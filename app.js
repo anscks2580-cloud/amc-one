@@ -3,7 +3,7 @@ import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, creat
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, getDoc, getDocs, writeBatch, runTransaction,
   query, where, setDoc, deleteDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
-import { firebaseConfig } from "./firebase-config.js?v=2";
+import { firebaseConfig } from "./firebase-config.js?v=3";
 
 /* ───────── 공통 도구 ───────── */
 const LIVE_PROPS = new Set(["value", "checked", "disabled", "selected", "indeterminate"]);
@@ -25,10 +25,37 @@ function h(tag, props, ...kids) {
   return el;
 }
 const $app = document.getElementById("app");
+new MutationObserver(() => labelTables($app)).observe($app, { childList: true, subtree: true });
 const clock = new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 const safeName = s => String(s).replace(/[<>:"/\\|?*]/g, "_");
 const compact = t => String(t).normalize("NFKC").replace(/\s+/g, "");
 const ROOM_COUNT = 30;
+const isTouch = matchMedia("(pointer:coarse)").matches;
+let audioCtx;
+function beep(kind) {
+  try {
+    audioCtx ??= new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    const tones = { new: [[880, 0, .12], [1320, .13, .12]], duplicate: [[660, 0, .18]], cancelled: [[520, 0, .15]], invalid: [[220, 0, .35]] }[kind] ?? [];
+    for (const [freq, at, len] of tones) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = freq; o.type = "sine";
+      g.gain.setValueAtTime(.25, audioCtx.currentTime + at);
+      g.gain.exponentialRampToValueAtTime(.001, audioCtx.currentTime + at + len);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(audioCtx.currentTime + at); o.stop(audioCtx.currentTime + at + len + .02);
+    }
+    if (kind && navigator.vibrate) navigator.vibrate(kind === "invalid" ? [80, 60, 80] : 60);
+  } catch { /* 소리 재생 불가 기기 */ }
+}
+// 휴대폰 화면에서 표를 카드 모양으로 보여 줄 때 쓰는 칸 이름
+function labelTables(root) {
+  for (const table of root.querySelectorAll("table.tbl")) {
+    const heads = Array.from(table.querySelectorAll("thead th"), th => th.textContent.trim());
+    for (const tr of table.querySelectorAll("tbody tr"))
+      Array.from(tr.children).forEach((td, i) => { if (!td.hasAttribute("data-label")) td.setAttribute("data-label", heads[i] ?? ""); });
+  }
+}
 const DEFAULT_VENUE = "신성중학교";
 const USER_DOMAIN = "@amc-one.local";
 
@@ -259,12 +286,17 @@ function layout(r, view) {
   const inner = view();
   const compBox = h("div", { class: "row" });
   const top = h("header", { class: "top" }, compBox, h("div", { class: "who" }, "관리자"));
-  const el = h("div", { class: "shell" },
-    h("aside", { class: "side" },
-      h("div", { class: "brand" }, h("b", {}, "AMC ONE"), h("small", {}, "Anyang Math Competition"), h("small", {}, "경시대회 통합 관리 시스템")),
-      h("nav", { class: "menu", "aria-label": "관리 메뉴" }, MENUS.map(([k, label]) => h("a", { href: "#/" + k, class: k === r ? "on" : "" }, label))),
-      h("button", { class: "out", onclick: () => signOut(auth) }, "로그아웃")),
-    h("div", { class: "main" }, top, inner.el));
+  const side = h("aside", { class: "side" });
+  const curLabel = (MENUS.find(([k]) => k === r) ?? MENUS[0])[1];
+  side.append(
+    h("div", { class: "brand" },
+      h("div", { class: "brand-name" }, h("b", {}, "AMC ONE"), h("small", {}, "Anyang Math Competition"), h("small", {}, "경시대회 통합 관리 시스템")),
+      h("span", { class: "cur" }, curLabel),
+      h("button", { class: "burger", type: "button", "aria-label": "메뉴", onclick: () => side.classList.toggle("open") }, "☰")),
+    h("nav", { class: "menu", "aria-label": "관리 메뉴" }, MENUS.map(([k, label]) =>
+      h("a", { href: "#/" + k, class: k === r ? "on" : "", onclick: () => side.classList.remove("open") }, label))),
+    h("button", { class: "out", onclick: () => signOut(auth) }, "로그아웃"));
+  const el = h("div", { class: "shell" }, side, h("div", { class: "main" }, top, inner.el));
   const update = () => {
     const c = comp();
     compBox.replaceChildren(
@@ -774,7 +806,9 @@ function attendanceView() {
   const tableBox = h("div");
   const video = h("video", { class: "scan-video", playsinline: true, muted: true, style: "display:none" });
   video.muted = true;
-  const camBtn = h("button", { class: "btn2", type: "button" }, "📷 휴대폰 카메라로 스캔");
+  const CAM_ON = "📷 카메라로 QR 스캔";
+  const camBtn = h("button", { class: isTouch ? "btn btn-big" : "btn2", type: "button" }, CAM_ON);
+  const focusScanner = () => { if (!isTouch) scanner.focus(); };
   let stream = null, rafId = 0, lastCode = "", lastAt = 0;
 
   async function checkIn(req) {
@@ -810,7 +844,7 @@ function attendanceView() {
     queue = queue.then(async () => {
       try { st.result = await checkIn(req); }
       catch (e) { console.error(e); st.result = { status: "invalid", message: "저장 결과를 확인할 수 없습니다. 같은 수험표를 다시 확인해 주세요." }; }
-      finally { st.waiting--; drawResult(); drawTable(); }
+      finally { st.waiting--; beep(st.result?.status); drawResult(); drawTable(); }
     });
   }
   function drawResult() {
@@ -837,56 +871,78 @@ function attendanceView() {
         h("td", {}, r.entered ? ["입실 · " + clock.format(new Date(r.entered)), " ",
           h("button", { class: "btn-sm red", disabled: st.waiting > 0, onclick: () => {
             if (!confirm(`${r.name} (${r.school}, ${r.birth}) 학생의 입실을 취소하고 미입실로 되돌릴까요?`)) return;
-            enqueue({ id: r.id, cancelEntered: r.entered }); scanner.focus();
+            enqueue({ id: r.id, cancelEntered: r.entered }); focusScanner();
           } }, "입실 취소")]
           : h("button", { class: "btn-sm blue", disabled: st.waiting > 0, onclick: () => {
             if (!confirm(`${r.name} (${r.school}, ${r.birth}) 학생을 수동 입실 처리할까요?`)) return;
-            enqueue({ id: r.id }); scanner.focus();
+            enqueue({ id: r.id }); focusScanner();
           } }, "수동 입실"))))))) : h("p", { class: "muted" }, "조건에 맞는 참가자가 없습니다."));
   }
   async function startCamera() {
     if (stream) return stopCamera();
     try {
-      const jsQR = (await import("https://esm.sh/jsqr@1.4.0")).default;
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+      beep(""); // 아이폰은 버튼을 누를 때 소리 장치를 깨워 둬야 이후 효과음이 납니다
+      let detector = null, jsQR = null;
+      if ("BarcodeDetector" in window) {
+        try { if ((await BarcodeDetector.getSupportedFormats()).includes("qr_code")) detector = new BarcodeDetector({ formats: ["qr_code"] }); } catch { detector = null; }
+      }
+      if (!detector) jsQR = (await import("https://esm.sh/jsqr@1.4.0")).default;
+      if (!navigator.mediaDevices?.getUserMedia) throw Error("카메라 미지원");
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
       video.srcObject = stream; video.style.display = "block"; await video.play();
       camBtn.textContent = "카메라 끄기";
+      video.scrollIntoView({ behavior: "smooth", block: "center" });
       const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d", { willReadFrequently: true });
-      const tick = () => {
+      let busy = false;
+      const found = data => {
+        const now = Date.now();
+        if (data && (data !== lastCode || now - lastAt > 3000)) { lastCode = data; lastAt = now; enqueue({ qr: data }); }
+      };
+      const tick = async () => {
         if (!stream) return;
-        if (video.readyState >= 2) {
-          const w = video.videoWidth, hh = video.videoHeight, scale = Math.min(1, 640 / w);
-          canvas.width = w * scale; canvas.height = hh * scale;
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const code = jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" });
-          const now = Date.now();
-          if (code?.data && (code.data !== lastCode || now - lastAt > 3000)) {
-            lastCode = code.data; lastAt = now;
-            navigator.vibrate?.(80);
-            enqueue({ qr: code.data });
-          }
+        if (video.readyState >= 2 && !busy) {
+          busy = true;
+          try {
+            if (detector) {
+              const codes = await detector.detect(video);
+              found(codes[0]?.rawValue);
+            } else {
+              const w = video.videoWidth, hh = video.videoHeight, scale = Math.min(1, 640 / w);
+              canvas.width = w * scale; canvas.height = hh * scale;
+              ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+              const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+              found(jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" })?.data);
+            }
+          } catch { /* 한 장면 인식 실패는 무시 */ }
+          busy = false;
         }
-        rafId = requestAnimationFrame(tick);
+        if (stream) rafId = requestAnimationFrame(tick);
       };
       tick();
-    } catch (e) { console.error(e); alert("카메라를 열 수 없습니다. 브라우저의 카메라 권한을 확인해 주세요."); stopCamera(); }
+    } catch (e) {
+      console.error(e); stopCamera();
+      alert(/iPhone|iPad/.test(navigator.userAgent)
+        ? "카메라를 열 수 없습니다. 설정 → Safari(또는 사용 중인 앱) → 카메라를 '허용'으로 바꾼 뒤 다시 눌러 주세요."
+        : "카메라를 열 수 없습니다. 주소창 왼쪽 자물쇠 → 권한 → 카메라를 '허용'으로 바꾼 뒤 다시 눌러 주세요.");
+    }
   }
   function stopCamera() {
     cancelAnimationFrame(rafId);
     stream?.getTracks().forEach(t => t.stop()); stream = null;
-    video.style.display = "none"; camBtn.textContent = "📷 휴대폰 카메라로 스캔";
+    video.style.display = "none"; camBtn.textContent = CAM_ON;
   }
   camBtn.onclick = startCamera;
   const desk = h("div", {}, banner,
     h("section", { class: "card", style: "margin-top:20px" }, h("h2", {}, "수험표 스캔"),
-      h("form", { class: "row", onsubmit: e => {
+      isTouch ? [camBtn, video, resultBox] : "",
+      h("form", { class: "row" + (isTouch ? " scan-form" : ""), onsubmit: e => {
         e.preventDefault();
         if (!scanner.value.trim()) return;
         enqueue({ qr: scanner.value }); scanner.value = ""; scanner.focus();
       } }, scanner, h("button", { class: "btn" }, "입실 확인")),
-      h("p", { class: "small muted" }, "USB 스캐너는 키보드 모드로 연결하고 스캔 후 Enter를 보내도록 설정하세요. 휴대폰은 아래 카메라 버튼을 쓰면 됩니다."),
-      camBtn, video, resultBox),
+      h("p", { class: "small muted" }, isTouch ? "카메라 버튼을 누르고 수험표 QR을 화면 가운데에 비추면 바로 입실 처리됩니다. 스캐너를 연결했다면 위 칸에 찍어도 됩니다."
+        : "USB 스캐너는 키보드 모드로 연결하고 스캔 후 Enter를 보내도록 설정하세요. 휴대폰에서는 카메라 버튼을 쓰면 됩니다."),
+      isTouch ? "" : [camBtn, video, resultBox]),
     h("section", { class: "card" }, h("h2", {}, "참가자 조회 · 수동 입실"),
       h("div", { class: "row", style: "margin-bottom:12px" },
         h("input", { class: "inp", type: "search", placeholder: "이름 또는 수험번호", oninput: e => { st.query = e.target.value; drawTable(); } }),
@@ -896,7 +952,7 @@ function attendanceView() {
   let lastComp = null;
   const update = () => {
     const c = needComp(body); if (!c) { lastComp = null; return; }
-    if (lastComp !== c.id) { lastComp = c.id; st.result = null; body.replaceChildren(desk); drawResult(); setTimeout(() => scanner.focus(), 0); }
+    if (lastComp !== c.id) { lastComp = c.id; st.result = null; body.replaceChildren(desk); drawResult(); setTimeout(focusScanner, 0); }
     drawTable();
   };
   return { el, update, destroy: stopCamera };
@@ -1044,7 +1100,7 @@ function settingsView() {
 function viewerView() {
   const st = { query: "" };
   const box = h("div");
-  const el = h("main", { style: "max-width:900px;margin:0 auto;padding:20px" },
+  const el = h("main", { class: "viewer" },
     h("header", { class: "row", style: "justify-content:space-between;margin-bottom:18px" },
       h("h1", { style: "font-size:24px" }, "AMC ONE 운영위원 조회"),
       h("div", { class: "row" }, S.role === "admin" ? h("a", { href: "#/" }, "관리자 화면") : "",
