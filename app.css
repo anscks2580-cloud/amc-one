@@ -106,7 +106,7 @@ table.tbl{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px;
   .menu a{text-align:center;padding:13px 8px;background:rgba(255,255,255,.06)}
   .top{padding:10px 14px}
   .top .row,.top label{width:100%}
-  .top label{display:flex;align-items:center;gap:8px}
+  .top .row>label{display:flex;flex-direction:row;align-items:center;gap:8px;white-space:nowrap}
   .top select{flex:1;min-width:0}
   .top .who{display:none}
   .page{padding:16px 12px calc(28px + env(safe-area-inset-bottom))}

@@ -3,7 +3,7 @@ import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, creat
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, getDoc, getDocs, writeBatch, runTransaction,
   query, where, setDoc, deleteDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
-import { firebaseConfig } from "./firebase-config.js?v=3";
+import { firebaseConfig } from "./firebase-config.js?v=4";
 
 /* ───────── 공통 도구 ───────── */
 const LIVE_PROPS = new Set(["value", "checked", "disabled", "selected", "indeterminate"]);
@@ -788,7 +788,7 @@ function ticketsView() {
           h("span", { role: "status", class: "red" }, st.msg)),
         unsupported.length ? h("p", {}, "학교·학년 확인 필요 · " + unsupported.map(s => `${s.name} (${s.school} ${s.grade})`).join(", ")) : "",
         !students.length ? h("p", { class: "muted" }, "등록된 참가자가 없습니다.") : ""),
-      sheets);
+      ...sheets);
   }
   return { el, update, destroy: () => document.body.classList.remove("printing") };
 }
