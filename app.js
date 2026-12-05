@@ -1,0 +1,1096 @@
+import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, createUserWithEmailAndPassword }
+  from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, getDoc, getDocs, writeBatch, runTransaction,
+  query, where, setDoc, deleteDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { firebaseConfig } from "./firebase-config.js";
+
+/* ───────── 공통 도구 ───────── */
+const LIVE_PROPS = new Set(["value", "checked", "disabled", "selected", "indeterminate"]);
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  const later = [];
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (LIVE_PROPS.has(k)) later.push([k, v]);
+    else if (k === "class") el.className = v;
+    else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat(Infinity)) {
+    if (c == null || c === false) continue;
+    el.append(c instanceof Node ? c : String(c));
+  }
+  for (const [k, v] of later) el[k] = v;
+  return el;
+}
+const $app = document.getElementById("app");
+const clock = new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+const safeName = s => String(s).replace(/[<>:"/\\|?*]/g, "_");
+const compact = t => String(t).normalize("NFKC").replace(/\s+/g, "");
+const ROOM_COUNT = 30;
+const DEFAULT_VENUE = "신성중학교";
+const USER_DOMAIN = "@amc-one.local";
+
+function download(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = h("a", { href: url, download: filename });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+let excelPromise;
+function loadExcel() {
+  excelPromise ??= new Promise((ok, fail) => {
+    const s = h("script", { src: "https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js" });
+    s.onload = () => ok(window.ExcelJS); s.onerror = () => { excelPromise = null; fail(Error("엑셀 도구를 불러오지 못했습니다. 인터넷 연결을 확인해 주세요.")); };
+    document.head.append(s);
+  });
+  return excelPromise;
+}
+async function sha256(buffer) {
+  const d = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(d), b => b.toString(16).padStart(2, "0")).join("");
+}
+function newToken() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128;
+  const x = Array.from(b, v => v.toString(16).padStart(2, "0")).join("");
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+}
+async function commitInChunks(ops) {
+  for (let i = 0; i < ops.length; i += 400) {
+    const batch = writeBatch(db);
+    for (const op of ops.slice(i, i + 400)) op(batch);
+    await batch.commit();
+  }
+}
+
+/* ───────── 학년·엑셀 규칙 (기존 시스템과 동일) ───────── */
+function gradeLabel({ school, grade }) {
+  const level = String(school).trim().match(/(초등학교|중학교|고등학교|초|중|고)$/)?.[0];
+  return level && /^\d+학년$/.test(grade) ? level[0] + " " + grade : grade;
+}
+function gradeOptions(records) {
+  return Array.from(new Set(["초 1학년", ...records.map(gradeLabel)])).sort((a, b) => {
+    const levels = ["초", "중", "고"];
+    return levels.indexOf(a[0]) - levels.indexOf(b[0]) || a.localeCompare(b, "ko", { numeric: true });
+  });
+}
+function numberPrefix(school, grade, date) {
+  const m = /^(초|중) ([1-6])학년$/.exec(gradeLabel({ school, grade }));
+  if (!m || (m[1] === "중" && Number(m[2]) > 3)) return null;
+  return (m[1] === "초" ? "1" : "2") + m[2].padStart(2, "0") + date.slice(2, 4);
+}
+function cellText(cell) {
+  if (cell.value instanceof Date) return cell.value.toISOString().slice(0, 10);
+  if (cell.type === 6 && cell.result != null) return String(cell.result instanceof Date ? cell.result.toISOString().slice(0, 10) : cell.result);
+  return String(cell.text ?? "").trim();
+}
+function birthDate(raw) {
+  let digits = String(raw).replace(/[./\-\s]/g, "");
+  if (/^\d{5,6}$/.test(digits)) digits = "20" + digits.padStart(6, "0");
+  const m = /^(\d{4})(\d{2})(\d{2})$/.exec(digits);
+  if (!m) return "";
+  const date = m.slice(1).join("-");
+  const stamp = Date.parse(date);
+  return Number.isFinite(stamp) && new Date(stamp).toISOString().startsWith(date) ? date : "";
+}
+async function openBook(file) {
+  if (!/\.xlsx$/i.test(file.name)) throw Error("엑셀 통합 문서(.xlsx)를 선택해 주세요.");
+  const ExcelJS = await loadExcel();
+  const book = new ExcelJS.Workbook();
+  try { await book.xlsx.load(await file.arrayBuffer()); }
+  catch { throw Error("엑셀 파일을 열 수 없습니다. .xlsx 형식으로 다시 저장해 주세요."); }
+  return book;
+}
+const HEADINGS = ["학생이름", "성별", "생년월일", "학교명", "학년", "보호자성함", "보호자연락처"];
+async function readRoster(file) {
+  const book = await openBook(file);
+  const rows = [];
+  const counts = { "학원 접수": 0, "개인 접수": 0 };
+  for (const sheet of book.worksheets.filter(s => s.state === "visible")) {
+    if (!sheet.actualRowCount) continue;
+    const columns = new Map();
+    let header = 0;
+    sheet.eachRow((row, index) => {
+      if (header) return;
+      const found = new Map();
+      row.eachCell((cell, i) => found.set(compact(cellText(cell)).replace(/^\d+[.)]/, ""), i));
+      if (!HEADINGS.every(k => found.has(k))) return;
+      if (found.has("학원명") === found.has("지정접수처")) return;
+      header = index;
+      found.forEach((i, k) => columns.set(k, i));
+    });
+    if (!header) throw Error(sheet.name + " 시트의 열 제목을 확인해 주세요. 기존 접수 양식의 학생·보호자 열과 학원명 또는 지정접수처 열이 필요합니다.");
+    const academy = columns.has("학원명");
+    const kind = academy ? "학원 접수" : "개인 접수";
+    sheet.eachRow((row, line) => {
+      if (line <= header) return;
+      const get = k => cellText(row.getCell(columns.get(k)));
+      const location = get(academy ? "학원명" : "지정접수처");
+      if (!HEADINGS.some(k => get(k)) && !location) return;
+      const [name, sex, rawBirth, school, rawGrade, guardian, rawPhone] = HEADINGS.map(get);
+      const birth = birthDate(rawBirth);
+      const gender = ({ 남자: "남", 여자: "여" })[sex] ?? sex;
+      const grade = compact(rawGrade).replace(/^(초등학교|중학교|고등학교|초등|중등|고등)(?=\d)/, "").replace(/^(\d)$/, "$1학년");
+      let digits = rawPhone.replace(/[\s()-]/g, "");
+      if (/^10\d{8}$/.test(digits)) digits = "0" + digits;
+      const phone = digits.replace(/^(01\d)(\d{3,4})(\d{4})$/, "$1-$2-$3");
+      const problems = [];
+      if (!name) problems.push("학생이름 누락");
+      if (!["남", "여"].includes(gender)) problems.push("성별 확인");
+      if (!birth) problems.push("생년월일 확인");
+      if (!school || !grade) problems.push("학교명·학년 확인");
+      if (!guardian) problems.push("보호자 성함 누락");
+      if (!/^0\d{8,10}$/.test(digits)) problems.push("연락처 확인");
+      if (academy && !location) problems.push("학원명 누락");
+      rows.push({ source: sheet.id + ":" + line, sheet: sheet.name, line, name, gender, birth: birth || rawBirth,
+        school, grade, guardian, phone, location, kind, sequence: ++counts[kind], problems, imported: false, duplicate: false });
+    });
+  }
+  if (!rows.length) throw Error("등록할 학생 행이 없습니다.");
+  return rows;
+}
+async function readScoreLines(file) {
+  const book = await openBook(file);
+  const lines = [];
+  for (const sheet of book.worksheets.filter(s => s.state === "visible" && s.actualRowCount)) {
+    let columns;
+    sheet.eachRow((row, line) => {
+      if (!columns) {
+        const found = {};
+        row.eachCell((cell, i) => {
+          const label = cellText(cell).replace(/\s+/g, "");
+          if (["이름", "학생명", "학생이름", "성명"].includes(label)) found.name = i;
+          if (label === "수험번호") found.number = i;
+          if (label === "생년월일") found.birth = i;
+          if (["점수", "총점"].includes(label)) found.points = i;
+          if (["시상내역", "수상내역", "시상", "상명"].includes(label)) found.award = i;
+        });
+        if ((found.name || found.number) && found.points && found.award) columns = found;
+        return;
+      }
+      const get = k => columns[k] ? cellText(row.getCell(columns[k])).trim() : "";
+      const points = get("points"), award = get("award");
+      if (points || award) lines.push({ sheet: sheet.name, line, number: get("number"), name: get("name"), birth: get("birth"), points, award });
+    });
+    if (!columns) throw Error(sheet.name + " 시트에 학생이름 또는 수험번호, 점수, 시상내역 열이 필요합니다.");
+  }
+  if (!lines.length) throw Error("입력된 점수나 시상내역이 없습니다.");
+  return lines;
+}
+
+/* ───────── 파이어베이스 ───────── */
+const configured = firebaseConfig.projectId && !String(firebaseConfig.apiKey).startsWith("여기에");
+let fb, auth, db;
+if (configured) { fb = initializeApp(firebaseConfig); auth = getAuth(fb); db = getFirestore(fb); }
+
+const S = {
+  user: null, role: null, authReady: false,
+  comps: [], compsReady: false, compId: localStorage.getItem("amc.comp") || "",
+  parts: [], partsReady: false,
+};
+let unsubComps = null, unsubParts = null;
+const comp = () => S.comps.find(c => c.id === S.compId) || S.comps[0] || null;
+const partsCol = cid => collection(db, "competitions", cid, "participants");
+
+function watchComps() {
+  unsubComps?.(); unsubComps = null;
+  if (!S.role) return;
+  unsubComps = onSnapshot(collection(db, "competitions"), snap => {
+    S.comps = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt?.seconds ?? 0).localeCompare(String(a.createdAt?.seconds ?? 0)));
+    S.compsReady = true;
+    watchParts();
+    refresh();
+  }, err => { console.error(err); S.compsReady = true; refresh(); });
+}
+let watchingFor = null;
+function watchParts() {
+  const c = comp();
+  if (watchingFor === (c?.id ?? null)) return;
+  unsubParts?.(); unsubParts = null; watchingFor = c?.id ?? null;
+  S.parts = []; S.partsReady = !c;
+  if (!c) return;
+  unsubParts = onSnapshot(partsCol(c.id), snap => {
+    S.parts = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => a.name.localeCompare(b.name, "ko") || a.id.localeCompare(b.id));
+    S.partsReady = true;
+    refresh();
+  }, err => { console.error(err); S.partsReady = true; refresh(); });
+}
+function selectComp(id) {
+  S.compId = id; localStorage.setItem("amc.comp", id);
+  watchParts(); refresh();
+}
+
+/* ───────── 화면 전환 ───────── */
+const MENUS = [
+  ["", "대시보드"], ["competitions", "대회 관리"], ["participants", "참가자 관리"], ["payments", "재료비 관리"],
+  ["rooms", "고사실 배정"], ["tickets", "수험표 발급"], ["attendance", "QR 입실 관리"], ["scores", "성적·시상 관리"],
+  ["reports", "통계 및 결산"], ["settings", "환경 설정"], ["view", "운영위원 조회"],
+];
+const route = () => location.hash.replace(/^#\/?/, "").split("?")[0];
+let current = null;      // { route, update }
+function refresh() { if (current?.update) current.update(); }
+
+function render() {
+  current?.destroy?.();
+  current = null;
+  if (!configured) return mount(setupNotice());
+  if (!S.authReady) { $app.replaceChildren(h("p", { class: "loading" }, "불러오는 중…")); return; }
+  let r = route();
+  if (!S.user || !S.role) return mount(loginView());
+  if (S.role !== "admin" && r !== "view") { location.hash = "#/view"; return; }
+  if (r === "login") { location.hash = S.role === "admin" ? "#/" : "#/view"; return; }
+  const views = { "": dashboardView, competitions: competitionsView, participants: participantsView, payments: paymentsView,
+    rooms: roomsView, tickets: ticketsView, attendance: attendanceView, scores: scoresView, reports: reportsView,
+    settings: settingsView, view: viewerView };
+  const view = views[r] ?? dashboardView;
+  if (r === "view") return mount(view());
+  mount(layout(r, view));
+}
+function mount(v) {
+  current = v;
+  $app.replaceChildren(v.el);
+  v.update?.();
+}
+function layout(r, view) {
+  const inner = view();
+  const compBox = h("div", { class: "row" });
+  const top = h("header", { class: "top" }, compBox, h("div", { class: "who" }, "관리자"));
+  const el = h("div", { class: "shell" },
+    h("aside", { class: "side" },
+      h("div", { class: "brand" }, h("b", {}, "AMC ONE"), h("small", {}, "Anyang Math Competition"), h("small", {}, "경시대회 통합 관리 시스템")),
+      h("nav", { class: "menu", "aria-label": "관리 메뉴" }, MENUS.map(([k, label]) => h("a", { href: "#/" + k, class: k === r ? "on" : "" }, label))),
+      h("button", { class: "out", onclick: () => signOut(auth) }, "로그아웃")),
+    h("div", { class: "main" }, top, inner.el));
+  const update = () => {
+    const c = comp();
+    compBox.replaceChildren(
+      inner.noCompBar ? "" : S.comps.length
+        ? h("label", {}, "대회 ", h("select", { class: "sel", value: c?.id, onchange: e => selectComp(e.target.value) },
+            S.comps.map(x => h("option", { value: x.id }, `${x.name} (${x.date})`))))
+        : S.compsReady ? h("span", { class: "muted" }, "등록된 대회가 없습니다") : "");
+    inner.update?.();
+  };
+  return { el, update, destroy: () => inner.destroy?.() };
+}
+function needComp(box) {
+  if (!S.compsReady) { box.replaceChildren(h("p", { class: "muted" }, "불러오는 중…")); return null; }
+  const c = comp();
+  if (!c) { box.replaceChildren(h("a", { href: "#/competitions" }, "먼저 대회를 등록해 주세요 →")); return null; }
+  if (!S.partsReady) { box.replaceChildren(h("p", { class: "muted" }, "명단을 불러오는 중…")); return null; }
+  return c;
+}
+
+/* ───────── 설정 전 안내 ───────── */
+function setupNotice() {
+  return { el: h("div", { class: "login" }, h("h1", {}, "AMC ONE"),
+    h("div", { class: "card" }, h("p", {}, "파이어베이스 연결 설정이 아직 없습니다."),
+      h("p", { class: "muted small" }, "firebase-config.js 파일에 새 프로젝트 설정값을 넣으면 바로 사용할 수 있습니다."))) };
+}
+
+/* ───────── 로그인 · 최초 관리자 ───────── */
+function loginView() {
+  const box = h("div", { class: "login" });
+  const el = h("div", {}, box);
+  (async () => {
+    let setup = true;
+    try { setup = (await getDoc(doc(db, "meta", "setup"))).exists(); } catch { setup = true; }
+    if (setup) return showLogin();
+    showFirstAdmin();
+  })();
+  function showLogin() {
+    const msg = h("p", { class: "msg red", role: "alert" });
+    const id = h("input", { class: "inp", name: "username", autocomplete: "username", required: true });
+    const pw = h("input", { class: "inp", type: "password", autocomplete: "current-password", required: true });
+    const btn = h("button", { class: "btn" }, "로그인");
+    box.replaceChildren(h("h1", {}, "AMC ONE 로그인"), h("form", { onsubmit: async e => {
+      e.preventDefault(); btn.disabled = true; msg.textContent = "";
+      try { await signInWithEmailAndPassword(auth, id.value.trim().toLowerCase() + USER_DOMAIN, pw.value); }
+      catch (err) {
+        msg.textContent = err.code === "auth/too-many-requests" ? "로그인 실패가 반복되었습니다. 잠시 후 다시 시도해 주세요." : "로그인 정보를 확인해 주세요.";
+        btn.disabled = false;
+      }
+    } }, h("label", {}, "아이디", id), h("label", {}, "비밀번호", pw), btn, msg));
+  }
+  function showFirstAdmin() {
+    const msg = h("p", { class: "msg red", role: "alert" });
+    const pw = h("input", { class: "inp", type: "password", minlength: 7, autocomplete: "new-password", required: true });
+    const pw2 = h("input", { class: "inp", type: "password", minlength: 7, autocomplete: "new-password", required: true });
+    const btn = h("button", { class: "btn" }, "관리자 계정 만들기");
+    box.replaceChildren(h("h1", {}, "처음 사용 설정"), h("form", { onsubmit: async e => {
+      e.preventDefault(); msg.textContent = "";
+      if (pw.value !== pw2.value) { msg.textContent = "비밀번호가 서로 다릅니다."; return; }
+      if (pw.value.length < 7) { msg.textContent = "비밀번호는 7자 이상으로 정해 주세요."; return; }
+      btn.disabled = true;
+      S.settingUp = true;
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, "admin" + USER_DOMAIN, pw.value);
+        const batch = writeBatch(db);
+        batch.set(doc(db, "users", cred.user.uid), { username: "admin", role: "admin" });
+        batch.set(doc(db, "meta", "setup"), { at: serverTimestamp() });
+        await batch.commit();
+        location.reload();
+      } catch (err) {
+        console.error(err);
+        msg.textContent = err.code === "auth/email-already-in-use" ? "이미 관리자 계정이 있습니다. 새로고침 후 로그인해 주세요."
+          : err.code === "auth/operation-not-allowed" ? "파이어베이스에서 이메일/비밀번호 로그인을 먼저 켜 주세요." : "만들지 못했습니다. 규칙 배포 여부를 확인해 주세요.";
+        S.settingUp = false;
+        if (auth.currentUser) signOut(auth);
+        btn.disabled = false;
+      }
+    } }, h("p", { class: "small muted" }, "관리자 아이디는 admin 입니다. 사용할 비밀번호를 정해 주세요."),
+      h("label", {}, "비밀번호 (7자 이상)", pw), h("label", {}, "비밀번호 확인", pw2), btn, msg));
+  }
+  return { el };
+}
+
+/* ───────── 대시보드 ───────── */
+function dashboardView() {
+  const box = h("div", { class: "page" });
+  const update = () => {
+    const c = needComp(box); if (!c) return;
+    const roster = S.parts, total = roster.length;
+    const academies = new Set(roster.filter(r => r.kind === "학원 접수" && r.location?.trim()).map(r => r.location.trim())).size;
+    const entered = roster.filter(r => r.entered).length;
+    const noAward = new Set(["", "-", "—", "없음", "해당없음", "미수상", "수상없음"]);
+    const winners = roster.filter(r => !noAward.has(String(r.award ?? "").replace(/\s/g, ""))).length;
+    const stats = [["전체 참가자", total + "명", "participants"], ["참가 학원", academies + "개", "participants"],
+      ["입실 완료", entered + "명", "attendance"], ["수상자", winners + "명", "scores"]];
+    const tasks = [["재료비 입금 확인", roster.filter(r => r.paid).length, "payments"],
+      ["고사실 배정", roster.filter(r => r.room != null).length, "rooms"],
+      ["수험번호·수험표 발급", roster.filter(r => r.number).length, "tickets"],
+      ["입실 확인", entered, "attendance"], ["성적 처리", roster.filter(r => r.score != null).length, "scores"]];
+    box.replaceChildren(
+      h("section", { class: "hero" }, h("p", {}, "ANYANG MATH COMPETITION"), h("h2", {}, c.name), h("p", {}, `${c.date} · ${c.venue}`)),
+      h("h1", {}, "대시보드"),
+      h("section", { class: "stats" }, stats.map(([t, v, k]) => h("a", { class: "stat", href: "#/" + k }, h("p", {}, t), h("b", {}, v)))),
+      h("section", { class: "card", style: "margin-top:28px" }, h("h2", {}, "대회 운영 현황"),
+        tasks.map(([label, n, k]) => {
+          const pct = total ? Math.round(n / total * 100) : 0;
+          return h("a", { class: "task", href: "#/" + k }, h("div", { class: "t" }, h("span", {}, label), h("span", { class: "muted" }, `${n} / ${total}명 · ${pct}%`)),
+            h("div", { class: "bar" }, h("i", { style: `width:${pct}%` })));
+        })),
+      h("p", { class: "muted small", style: "text-align:center" }, "AMC ONE | 안양시학원연합회 보습협의회", h("br"), "All-in-One Competition Management System"));
+  };
+  return { el: box, update };
+}
+
+/* ───────── 대회 관리 ───────── */
+function validDate(d) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || d.startsWith("0000")) return false;
+  const t = Date.parse(d);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === d;
+}
+function competitionsView() {
+  const list = h("div");
+  const msg = h("p", { class: "msg", role: "status" });
+  const name = h("input", { class: "inp", maxlength: 120, required: true });
+  const date = h("input", { class: "inp", type: "date", required: true });
+  const venue = h("input", { class: "inp", maxlength: 120, required: true, value: DEFAULT_VENUE });
+  const btn = h("button", { class: "btn" }, "대회 등록");
+  const form = h("form", { class: "card", onsubmit: async e => {
+    e.preventDefault(); msg.textContent = "";
+    const n = name.value.trim(), d = date.value, v = venue.value.trim();
+    if (!n || n.length > 120) return msg.textContent = "대회명을 1~120자로 입력해 주세요.";
+    if (!validDate(d)) return msg.textContent = "개최일을 확인해 주세요.";
+    if (!v) return msg.textContent = "고사장 이름을 1~120자로 입력해 주세요.";
+    if (S.comps.some(c => c.name === n && c.date === d)) return msg.textContent = "같은 이름과 개최일의 대회가 이미 있습니다.";
+    btn.disabled = true;
+    try {
+      const ref = await addDoc(collection(db, "competitions"), { name: n, date: d, venue: v, createdAt: serverTimestamp() });
+      name.value = ""; date.value = ""; msg.textContent = "대회를 등록했습니다.";
+      selectComp(ref.id);
+    } catch { msg.textContent = "저장하지 못했습니다. 다시 시도해 주세요."; }
+    btn.disabled = false;
+  } }, h("h2", {}, "새 대회 등록"),
+    h("div", { class: "grid2" }, h("label", {}, "대회명", name), h("label", {}, "개최일", date), h("label", {}, "고사장", venue)), btn, msg);
+  const el = h("div", { class: "page" }, h("h1", {}, "대회 관리"), form, h("section", { class: "card" }, h("h2", {}, "등록된 대회"), list));
+  const editor = (label, type, value, save) => {
+    const m = h("span", { class: "small", role: "status" });
+    const inp = h("input", { class: "inp", type, value, required: true, maxlength: 120 });
+    return h("details", {}, h("summary", { class: "blue small", style: "cursor:pointer" }, label + " 수정"),
+      h("form", { class: "row", style: "margin-top:8px", onsubmit: async e => {
+        e.preventDefault(); m.textContent = "";
+        const r = await save(inp.value.trim()); if (r) m.textContent = r;
+      } }, inp, h("button", { class: "btn" }, "저장"), m));
+  };
+  const update = () => {
+    if (!S.compsReady) return list.replaceChildren(h("p", { class: "muted" }, "목록을 불러오는 중…"));
+    if (!S.comps.length) return list.replaceChildren(h("p", { class: "muted", style: "text-align:center;padding:40px" }, "등록된 대회가 없습니다."));
+    list.replaceChildren(h("ul", { style: "list-style:none;padding:0;margin:0" }, S.comps.map(c =>
+      h("li", { class: "row", style: "justify-content:space-between;border-bottom:1px solid #e2e8f0;padding:12px 0" },
+        h("strong", {}, c.name), h("time", {}, c.date),
+        editor("날짜", "date", c.date, async d => {
+          if (!validDate(d)) return "개최일을 확인해 주세요.";
+          if (S.comps.some(x => x.id !== c.id && x.name === c.name && x.date === d)) return "같은 이름과 날짜의 대회가 있습니다.";
+          try { await updateDoc(doc(db, "competitions", c.id), { date: d }); } catch { return "저장하지 못했습니다."; }
+        }),
+        h("span", {}, "고사장 · " + c.venue),
+        editor("고사장", "text", c.venue, async v => {
+          if (!v) return "고사장 이름을 입력해 주세요.";
+          try { await updateDoc(doc(db, "competitions", c.id), { venue: v }); } catch { return "저장하지 못했습니다."; }
+        })))));
+  };
+  return { el, update, noCompBar: true };
+}
+
+/* ───────── 참가자 표 (참가자·재료비·성적 공용) ───────── */
+const FIELDS = [["name", "학생이름"], ["gender", "성별"], ["birth", "생년월일"], ["school", "학교명"], ["grade", "학년"],
+  ["guardian", "보호자 성함"], ["phone", "보호자 연락처"], ["kind", "접수 구분"], ["location", "학원명 / 지정접수처"]];
+const cells = row => FIELDS.map(([k]) => h("td", {}, row[k] || (k === "location" && row.kind === "개인 접수" ? "접수처 미기재" : "—")));
+function gradeSelect(records, value, onChange) {
+  return h("label", {}, "학년 ", h("select", { class: "sel", "aria-label": "학년", onchange: e => onChange(e.target.value), value },
+    h("option", { value: "" }, "전체"), gradeOptions(records).map(g => h("option", {}, g))));
+}
+function filteredRoster(mode) {   // mode: delete | payment | results
+  const st = { kind: "", place: "", grade: "" };
+  const el = h("div");
+  let records = [];
+  function draw() {
+    const byKind = records.filter(r => !st.kind || r.kind === st.kind);
+    const places = Array.from(new Set(byKind.map(r => r.location || "접수처 미기재"))).sort();
+    if (st.place && !places.includes(st.place)) st.place = "";
+    const rows = byKind.filter(r => (!st.place || (r.location || "접수처 미기재") === st.place) && (!st.grade || gradeLabel(r) === st.grade));
+    const lastCol = mode === "results" ? [h("th", {}, "점수"), h("th", {}, "시상내역")] : h("th", { class: mode === "payment" ? "c" : "" }, mode === "payment" ? "입금 확인" : "참가 취소");
+    el.replaceChildren(
+      h("div", { class: "row", style: "margin:14px 0" },
+        h("label", {}, "접수 구분 ", h("select", { class: "sel", value: st.kind, onchange: e => { st.kind = e.target.value; st.place = ""; draw(); } },
+          h("option", { value: "" }, "전체"), h("option", {}, "학원 접수"), h("option", {}, "개인 접수"))),
+        h("label", {}, "학원 / 지정접수처 ", h("select", { class: "sel", value: st.place, onchange: e => { st.place = e.target.value; draw(); } },
+          h("option", { value: "" }, "전체"), places.map(p => h("option", {}, p)))),
+        gradeSelect(records, st.grade, g => { st.grade = g; draw(); })),
+      rows.length ? h("div", { class: "tbl-wrap" }, h("table", { class: "tbl" },
+        h("thead", {}, h("tr", {}, h("th", {}, "순번"), FIELDS.map(([, l]) => h("th", {}, l)), lastCol)),
+        h("tbody", {}, rows.map((r, i) => h("tr", {}, h("td", {}, i + 1), cells(r), control(r))))))
+        : h("p", { class: "muted" }, records.length ? "조건에 맞는 참가자가 없습니다." : "등록된 참가자가 없습니다."));
+  }
+  function control(r) {
+    if (mode === "results") return [h("td", {}, r.score ?? "—"), h("td", {}, r.award || "—")];
+    const c = comp();
+    if (mode === "payment") return h("td", { class: "c" }, h("input", { type: "checkbox", "aria-label": r.name + " 입금 확인", checked: !!r.paid,
+      style: "width:20px;height:20px;accent-color:#1d4ed8", onchange: async e => {
+        e.target.disabled = true;
+        try { await updateDoc(doc(partsCol(c.id), r.id), { paid: e.target.checked }); }
+        catch { alert("저장하지 못했습니다. 다시 시도해 주세요."); e.target.checked = !e.target.checked; }
+        e.target.disabled = false;
+      } }));
+    return h("td", {}, h("button", { class: "btn-sm red", onclick: async e => {
+      if (!confirm(`${r.name} (${r.school}, ${r.birth}) 학생을 이 대회에서 삭제할까요?`)) return;
+      e.target.disabled = true;
+      try { await deleteDoc(doc(partsCol(c.id), r.id)); } catch { alert("삭제하지 못했습니다."); e.target.disabled = false; }
+    } }, "삭제"));
+  }
+  return { el, set(list) { records = list; draw(); } };
+}
+
+/* ───────── 참가자 관리 ───────── */
+function participantsView() {
+  const st = { file: null, rows: [], hash: "", selected: new Set(), busy: false, msg: "" };
+  const roster = filteredRoster("delete");
+  const upload = h("section", { class: "card" });
+  const listCard = h("section", { class: "card" });
+  const body = h("div");
+  const el = h("div", { class: "page" }, h("h1", {}, "참가자 관리"),
+    h("section", { class: "card" }, h("h2", {}, "엑셀 양식 다운로드"), h("div", { class: "row" },
+      h("a", { class: "btn-line", href: "templates/academy.xlsx", download: "AMC ONE 학원 접수 양식.xlsx" }, "학원 접수 양식 다운로드"),
+      h("a", { class: "btn-line", href: "templates/individual.xlsx", download: "AMC ONE 개인 접수 양식.xlsx" }, "개인 접수 양식 다운로드"))),
+    body);
+  const fileInput = h("input", { type: "file", accept: ".xlsx", style: "display:block;margin:12px 0", onchange: e => {
+    st.file = e.target.files?.[0] ?? null; st.rows = []; st.msg = ""; drawUpload();
+  } });
+  const key = r => compact(r.name) + "|" + r.birth;
+  function markRows() {
+    const saved = new Set(S.parts.filter(p => p.fileHash === st.hash).map(p => p.source));
+    const ids = new Set(S.parts.map(key));
+    const counts = new Map();
+    for (const r of st.rows) counts.set(key(r), (counts.get(key(r)) ?? 0) + 1);
+    for (const r of st.rows) { r.imported = saved.has(r.source); r.duplicate = ids.has(key(r)) || counts.get(key(r)) > 1; }
+  }
+  async function preview() {
+    st.busy = true; st.msg = ""; drawUpload();
+    try {
+      const buf = await st.file.arrayBuffer();
+      st.hash = await sha256(buf);
+      st.rows = await readRoster(st.file);
+      markRows();
+      st.selected = new Set(st.rows.filter(r => !r.problems.length && !r.imported && !r.duplicate).map(r => r.source));
+    } catch (e) { st.msg = e.message || "파일을 처리하지 못했습니다."; st.rows = []; }
+    st.busy = false; drawUpload();
+  }
+  async function save() {
+    const c = comp(); if (!c) return;
+    markRows();
+    const chosen = st.rows.filter(r => st.selected.has(r.source) && !r.imported);
+    if (chosen.some(r => r.problems.length)) { st.msg = "확인이 필요한 행이 있습니다. 미리보기를 다시 확인해 주세요."; return drawUpload(); }
+    st.busy = true; drawUpload();
+    try {
+      await commitInChunks(chosen.map(r => b => b.set(doc(partsCol(c.id)), {
+        fileHash: st.hash, source: r.source, name: r.name, gender: r.gender, birth: r.birth, school: r.school, grade: r.grade,
+        guardian: r.guardian, phone: r.phone, kind: r.kind, location: r.location,
+        paid: false, room: null, number: null, token: null, entered: null, method: null, score: null, award: "",
+      })));
+      st.msg = chosen.length + "명을 등록했습니다."; st.rows = []; st.file = null; fileInput.value = "";
+    } catch (e) { console.error(e); st.msg = "저장하지 못했습니다. 다시 시도해 주세요."; }
+    st.busy = false; drawUpload();
+  }
+  function drawUpload() {
+    fileInput.disabled = st.busy;
+    const kids = [h("h2", {}, "엑셀로 접수"), h("label", { class: "small" }, "학원 또는 개인 접수 명단 (.xlsx)", fileInput),
+      h("button", { class: "btn", disabled: !st.file || st.busy, onclick: preview }, "미리보기")];
+    if (st.rows.length) kids.push(h("div", { style: "margin-top:20px" },
+      h("h3", {}, `접수 미리보기 · ${st.rows.length}명`),
+      h("p", { class: "small muted" }, "이름과 생년월일이 같은 학생은 확인 후 선택하세요. 오류가 있는 행은 엑셀을 수정한 뒤 다시 올려 주세요."),
+      h("div", { class: "tbl-wrap" }, h("table", { class: "tbl" },
+        h("thead", {}, h("tr", {}, h("th", {}, "등록"), h("th", {}, "접수 순번"), h("th", {}, "확인 사항"), FIELDS.map(([, l]) => h("th", {}, l)))),
+        h("tbody", {}, st.rows.map(r => h("tr", {},
+          h("td", {}, h("input", { type: "checkbox", disabled: st.busy || r.imported || !!r.problems.length, checked: st.selected.has(r.source),
+            onchange: e => { e.target.checked ? st.selected.add(r.source) : st.selected.delete(r.source); drawUpload(); } })),
+          h("td", { title: `${r.sheet} 시트 ${r.line}행` }, `${r.kind} ${r.sequence}`),
+          h("td", {}, r.problems.join(", ") || (r.imported ? "이미 등록한 행" : r.duplicate ? "중복 가능" : "등록 가능")),
+          cells(r)))))),
+      h("button", { class: "btn", style: "margin-top:14px", disabled: st.busy || !st.selected.size, onclick: save }, `${st.selected.size}명 등록 확정`)));
+    kids.push(h("p", { class: "msg", role: "status" }, st.busy ? "처리 중…" : st.msg));
+    upload.replaceChildren(...kids);
+  }
+  drawUpload();
+  let lastComp = null;
+  const update = () => {
+    const c = needComp(body); if (!c) { lastComp = null; return; }
+    if (lastComp !== c.id) { lastComp = c.id; st.rows = []; st.msg = ""; drawUpload(); body.replaceChildren(upload, listCard); }
+    listCard.replaceChildren(h("h2", {}, `등록된 참가자 · ${S.parts.length}명`), roster.el);
+    roster.set(S.parts);
+  };
+  return { el, update };
+}
+
+/* ───────── 재료비 관리 ───────── */
+function paymentsView() {
+  const roster = filteredRoster("payment");
+  const body = h("div"), head = h("h2", { class: "row", "aria-live": "polite" });
+  const el = h("div", { class: "page" }, h("h1", {}, "재료비 관리"), body);
+  const update = () => {
+    const c = needComp(body); if (!c) return;
+    if (!body.contains(roster.el)) body.replaceChildren(h("section", { class: "card" }, head, roster.el));
+    head.replaceChildren(h("span", {}, `총 입금자 ${S.parts.filter(r => r.paid).length}명`), h("span", { class: "small muted", style: "font-weight:normal" }, `전체 참가자 ${S.parts.length}명`));
+    roster.set(S.parts);
+  };
+  return { el, update };
+}
+
+/* ───────── 고사실 배정 ───────── */
+function roomsView() {
+  const st = { room: 1, grade: "", assigned: false, selected: new Set(), msg: "", busy: false };
+  const body = h("div");
+  const el = h("div", { class: "page" }, h("h1", {}, "고사실 배정"), body);
+  async function exportXlsx(c) {
+    try {
+      const ExcelJS = await loadExcel();
+      const assigned = S.parts.filter(p => p.room != null).sort((a, b) => a.room - b.room || a.name.localeCompare(b.name, "ko"));
+      const wb = new ExcelJS.Workbook();
+      const sh = wb.addWorksheet("전체 배정 명단", { views: [{ state: "frozen", ySplit: 3 }] });
+      sh.mergeCells("A1:H1");
+      sh.getCell("A1").value = c.name + " · 고사실 배정 명단";
+      sh.getCell("A1").font = { bold: true, size: 14, color: { argb: "FFFFFFFF" } };
+      sh.getCell("A1").fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF142E4D" } };
+      sh.getRow(1).height = 25;
+      sh.mergeCells("A2:H2");
+      sh.getCell("A2").value = c.date + "  |  배정 인원 " + assigned.length + "명";
+      const header = sh.addRow(["순번", "고사실", "학생이름", "학교명", "학년", "생년월일", "접수 구분", "학원 / 지정접수처"]);
+      header.font = { bold: true };
+      header.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE4EFF7" } };
+      assigned.forEach((r, i) => sh.addRow([i + 1, r.room, r.name, r.school, r.grade, r.birth, r.kind, r.location]));
+      sh.getColumn(2).numFmt = '0"고사실"';
+      [9, 13, 16, 26, 12, 17, 16, 30].forEach((w, i) => { sh.getColumn(i + 1).width = w; });
+      sh.autoFilter = "A3:H3";
+      download(new Blob([await wb.xlsx.writeBuffer()], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }),
+        safeName(c.name) + "_" + c.date + "_전체배정명단.xlsx");
+    } catch (e) { alert(e.message || "다운로드하지 못했습니다."); }
+  }
+  let lastComp = null;
+  const update = () => {
+    const c = needComp(body); if (!c) return;
+    if (lastComp !== c.id) { lastComp = c.id; st.selected.clear(); st.msg = ""; }
+    const students = S.parts;
+    const counts = Array(ROOM_COUNT + 1).fill(0);
+    for (const r of students) counts[r.room ?? 0]++;
+    const visible = students.filter(r => (r.room ?? null) === (st.assigned ? st.room : null) && (!st.grade || gradeLabel(r) === st.grade));
+    const chosen = visible.filter(r => st.selected.has(r.id));
+    const clear = () => { st.selected.clear(); st.msg = ""; update(); };
+    const save = async () => {
+      st.busy = true; update();
+      try {
+        await commitInChunks(chosen.map(r => b => b.update(doc(partsCol(c.id), r.id), { room: st.assigned ? null : st.room })));
+        st.msg = st.assigned ? chosen.length + "명의 배정을 해제했습니다." : chosen.length + "명을 " + st.room + "고사실에 배정했습니다.";
+        st.selected.clear();
+      } catch { st.msg = "저장하지 못했습니다. 다시 시도해 주세요."; }
+      st.busy = false; update();
+    };
+    body.replaceChildren(
+      h("button", { class: "btn-line", onclick: () => exportXlsx(c) }, "전체 배정 명단 다운로드 (.xlsx)"),
+      h("section", { class: "card", style: "margin-top:20px" },
+        h("h2", {}, "고사실별 참가자 배정"),
+        h("div", { class: "row" },
+          h("label", {}, "고사실 ", h("select", { class: "sel", value: String(st.room), disabled: st.busy, onchange: e => { st.room = Number(e.target.value); clear(); } },
+            Array.from({ length: ROOM_COUNT }, (_, i) => h("option", { value: String(i + 1) }, `${i + 1}고사실 · ${counts[i + 1]}명`)))),
+          gradeSelect(students, st.grade, g => { st.grade = g; clear(); })),
+        h("div", { class: "chips", style: "margin:14px 0" }, [false, true].map(m =>
+          h("button", { class: "chip" + (st.assigned === m ? " on" : ""), disabled: st.busy, onclick: () => { st.assigned = m; clear(); } },
+            m ? `${st.room}고사실 명단 · ${counts[st.room]}명` : `미배정 참가자 · ${counts[0]}명`))),
+        visible.length ? [
+          h("div", { class: "tbl-wrap" }, h("table", { class: "tbl" },
+            h("thead", {}, h("tr", {}, h("th", {}, h("input", { type: "checkbox", "aria-label": "전체 선택", checked: chosen.length === visible.length,
+              onchange: e => { st.selected = new Set(e.target.checked ? visible.map(r => r.id) : []); update(); } })),
+              ["순번", "학생이름", "학교명", "학년", "생년월일", "학원 / 지정접수처"].map(t => h("th", {}, t)))),
+            h("tbody", {}, visible.map((r, i) => h("tr", {},
+              h("td", {}, h("input", { type: "checkbox", checked: st.selected.has(r.id), onchange: e => { e.target.checked ? st.selected.add(r.id) : st.selected.delete(r.id); update(); } })),
+              h("td", {}, i + 1), h("td", {}, r.name), h("td", {}, r.school), h("td", {}, r.grade), h("td", {}, r.birth), h("td", {}, r.location || "접수처 미기재")))))),
+          h("button", { class: "btn", style: "margin-top:14px", disabled: !chosen.length || st.busy, onclick: save },
+            st.assigned ? `선택 ${chosen.length}명 배정 해제` : `선택 ${chosen.length}명 ${st.room}고사실에 배정`)]
+          : h("p", { class: "muted" }, "조건에 맞는 참가자가 없습니다."),
+        h("p", { class: "msg", role: "status" }, st.busy ? "저장 중…" : st.msg)));
+  };
+  return { el, update };
+}
+
+/* ───────── 수험표 발급 ───────── */
+let QR;
+const qrCache = new Map();
+async function qrData(token) {
+  if (!qrCache.has(token)) {
+    QR ??= (await import("https://esm.sh/qrcode@1.5.4")).default;
+    qrCache.set(token, await QR.toDataURL("AMCONE:" + token, { margin: 4, width: 240, errorCorrectionLevel: "M" }));
+  }
+  return qrCache.get(token);
+}
+function ticketsView() {
+  const body = h("div");
+  const el = h("div", { class: "page" }, h("h1", { class: "no-print" }, "수험표 발급"), body);
+  const st = { busy: false, msg: "", progress: "" };
+  document.body.classList.add("printing");
+  async function issue(c) {
+    st.busy = true; st.msg = ""; update();
+    try {
+      await runTransaction(db, async tx => {
+        const fresh = [];
+        for (const p of S.parts) fresh.push({ ref: doc(partsCol(c.id), p.id), snap: await tx.get(doc(partsCol(c.id), p.id)) });
+        const counters = new Map();
+        for (const { snap } of fresh) {
+          const n = snap.exists() && snap.data().number;
+          if (!n) continue;
+          const prefix = n.slice(0, -3), seq = Number(n.slice(-3));
+          counters.set(prefix, Math.max(counters.get(prefix) ?? 0, seq));
+        }
+        const todo = fresh.filter(f => f.snap.exists() && !f.snap.data().number)
+          .sort((a, b) => (a.snap.data().source > b.snap.data().source ? 1 : -1));
+        for (const { ref, snap } of todo) {
+          const d = snap.data();
+          const prefix = numberPrefix(d.school, d.grade, c.date);
+          if (!prefix) continue;
+          const next = (counters.get(prefix) ?? 0) + 1;
+          if (next > 999) throw Error("학년별 수험번호는 999번까지 발급할 수 있습니다.");
+          counters.set(prefix, next);
+          tx.update(ref, { number: prefix + String(next).padStart(3, "0"), token: newToken() });
+        }
+      });
+    } catch (e) { console.error(e); st.msg = e.message?.includes("999") ? e.message : "발급하지 못했습니다. 다시 시도해 주세요."; }
+    st.busy = false; update();
+  }
+  async function saveImages(cards, archive) {
+    st.progress = "준비 중…"; update();
+    try {
+      const { toBlob } = await import("https://esm.sh/html-to-image@1.11.13");
+      const zip = archive ? new (await import("https://esm.sh/jszip@3.10.1")).default() : null;
+      let file = null, filename = "";
+      for (const [i, card] of cards.entries()) {
+        st.progress = `${i + 1} / ${cards.length}장 준비 중…`; drawProgress();
+        await Promise.all(Array.from(card.querySelectorAll("img")).map(img => img.decode().catch(() => {})));
+        file = await toBlob(card, { pixelRatio: 3, backgroundColor: "white", skipFonts: true });
+        if (!file) throw Error();
+        filename = card.dataset.ticketFile;
+        if (zip) zip.file(filename, await file.arrayBuffer());
+      }
+      if (zip) { file = await zip.generateAsync({ type: "blob" }); filename = safeName(archive) + "_수험표.zip"; }
+      download(file, filename);
+    } catch (e) { console.error(e); alert("이미지를 저장하지 못했습니다. 다시 시도해 주세요."); }
+    st.progress = ""; update();
+  }
+  let progressEl = null;
+  const drawProgress = () => { if (progressEl) progressEl.textContent = st.progress; };
+  let drawId = 0;
+  async function update() {
+    const c = needComp(body); if (!c) return;
+    const id = ++drawId;
+    const students = [...S.parts].sort((a, b) => (a.number ?? "~").localeCompare(b.number ?? "~") || a.id.localeCompare(b.id));
+    const ready = students.filter(s => s.number && s.token);
+    const unsupported = students.filter(s => !s.number && !numberPrefix(s.school, s.grade, c.date));
+    const pending = students.length - ready.length - unsupported.length;
+    const cards = await Promise.all(ready.map(async s => {
+      const fields = [["수험번호", s.number], ["응시학년", gradeLabel(s)], ["고사실", s.room ? s.room + "고사실" : "미배정"],
+        ["이름", s.name], ["생년월일", s.birth], ["학교 / 학년", s.school + " · " + s.grade],
+        [s.kind === "학원 접수" ? "학원" : "지정접수처", s.location || "—"], ["보호자 연락처", s.phone]];
+      const card = h("article", { class: "exam-card", id: "ticket-" + s.number, "data-ticket-file": s.number + "_" + safeName(s.name) + ".png" },
+        h("header", {}, c.name), h("h2", {}, "[ 수 험 표 ]"),
+        h("dl", {}, fields.map(([l, v]) => h("div", {}, h("dt", {}, l), h("dd", {}, v)))),
+        h("p", { class: "exam-date" }, "▶ 시험 일자　" + c.date, h("br"), "▶ 고사장　" + c.venue),
+        h("p", { class: "exam-cert" }, "위 학생은 AMC 안양시 수학경시대회", h("br"), "응시자임을 증명합니다."),
+        h("div", { class: "exam-issuer" }, h("div", {}, h("strong", {}, "사단법인 안양시 학원연합회"), h("br"), "보습분과협의회"),
+          h("img", { src: "ticket-seal.png", alt: "직인" })),
+        h("figure", {}, h("img", { src: await qrData(s.token), alt: s.number + " 입실 확인 QR코드" }), h("figcaption", {}, "입실 확인 QR")));
+      return h("div", {}, card, h("div", { class: "ticket-one no-print" },
+        h("button", { class: "btn2", disabled: !!st.progress, onclick: () => saveImages([card]) }, "이 수험표 이미지 저장 (PNG)")));
+    }));
+    if (id !== drawId) return;
+    progressEl = h("span", { class: "small" }, st.progress);
+    const sheets = [];
+    for (let i = 0; i < cards.length; i += 2) sheets.push(h("div", { class: "exam-sheet" }, cards.slice(i, i + 2)));
+    body.replaceChildren(
+      h("div", { class: "no-print" },
+        h("div", { class: "row", style: "margin:4px 0 14px" },
+          h("button", { class: "btn", disabled: !pending || st.busy, onclick: () => issue(c) }, st.busy ? "발급 중…" : `미발급 ${pending}명 수험표 발급`),
+          h("button", { class: "btn2", disabled: !ready.length || st.busy, onclick: () => window.print() }, `발급된 ${ready.length}명 인쇄`),
+          ready.length ? h("button", { class: "btn2", disabled: !!st.progress, onclick: () => saveImages(Array.from(body.querySelectorAll(".exam-card")), c.name + "_" + c.date) },
+            st.progress ? "" : "전체 수험표 이미지 다운로드 (ZIP)", progressEl) : "",
+          h("span", { role: "status", class: "red" }, st.msg)),
+        unsupported.length ? h("p", {}, "학교·학년 확인 필요 · " + unsupported.map(s => `${s.name} (${s.school} ${s.grade})`).join(", ")) : "",
+        !students.length ? h("p", { class: "muted" }, "등록된 참가자가 없습니다.") : ""),
+      sheets);
+  }
+  return { el, update, destroy: () => document.body.classList.remove("printing") };
+}
+
+/* ───────── QR 입실 관리 ───────── */
+function attendanceView() {
+  const st = { waiting: 0, result: null, query: "", filter: "" };
+  let queue = Promise.resolve();
+  const body = h("div");
+  const el = h("div", { class: "page" }, h("h1", {}, "QR 입실 관리"), body);
+  const banner = h("div", { class: "banner", "aria-live": "polite" });
+  const resultBox = h("div", { role: "status" });
+  const scanner = h("input", { class: "inp", style: "flex:1;min-width:0", "aria-label": "QR 스캔 입력", autocomplete: "off", spellcheck: "false",
+    placeholder: "여기를 선택하고 QR코드를 스캔하세요" });
+  const tableBox = h("div");
+  const video = h("video", { class: "scan-video", playsinline: true, muted: true, style: "display:none" });
+  video.muted = true;
+  const camBtn = h("button", { class: "btn2", type: "button" }, "📷 휴대폰 카메라로 스캔");
+  let stream = null, rafId = 0, lastCode = "", lastAt = 0;
+
+  async function checkIn(req) {
+    const c = comp();
+    let target;
+    if ("qr" in req) {
+      const m = /^AMCONE:([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i.exec(req.qr.trim());
+      target = m && S.parts.find(p => p.token === m[1].toLowerCase());
+      if (!target && m) {
+        const snap = await getDocs(query(partsCol(c.id), where("token", "==", m[1].toLowerCase())));
+        if (!snap.empty) target = { id: snap.docs[0].id };
+      }
+    } else target = S.parts.find(p => p.id === req.id);
+    if (!target) return { status: "invalid", message: "선택한 대회의 참가자 정보를 확인해 주세요." };
+    const ref = doc(partsCol(c.id), target.id);
+    return runTransaction(db, async tx => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return { status: "invalid", message: "선택한 대회의 참가자 정보를 확인해 주세요." };
+      const row = snap.data();
+      if ("cancelEntered" in req) {
+        if (!row.entered || row.entered !== req.cancelEntered) return { status: "invalid", message: "입실 기록이 변경되었습니다. 명단에서 현재 상태를 확인해 주세요." };
+        tx.update(ref, { entered: null, method: null });
+        return { status: "cancelled", name: row.name };
+      }
+      if (row.entered) return { status: "duplicate", name: row.name, room: row.room, entered: row.entered };
+      const entered = new Date().toISOString();
+      tx.update(ref, { entered, method: "qr" in req ? "QR" : "수동" });
+      return { status: "new", name: row.name, room: row.room, entered };
+    });
+  }
+  function enqueue(req) {
+    st.waiting++; drawResult(); drawTable();
+    queue = queue.then(async () => {
+      try { st.result = await checkIn(req); }
+      catch (e) { console.error(e); st.result = { status: "invalid", message: "저장 결과를 확인할 수 없습니다. 같은 수험표를 다시 확인해 주세요." }; }
+      finally { st.waiting--; drawResult(); drawTable(); }
+    });
+  }
+  function drawResult() {
+    const r = st.result;
+    const room = x => x.room ? x.room + "고사실" : "고사실 미배정";
+    resultBox.replaceChildren(
+      r ? h("div", { class: "result " + ({ new: "r-new", duplicate: "r-dup", cancelled: "r-cancel" }[r.status] ?? "r-bad") },
+        r.status === "invalid" ? [h("b", {}, "수험표 확인 필요"), h("p", { style: "margin:4px 0 0" }, r.message)]
+        : r.status === "cancelled" ? h("b", {}, `입실 취소 · ${r.name} · 미입실`)
+        : [h("b", { style: "font-size:26px" }, `${r.status === "new" ? "입실 완료" : "이미 입실"} · ${r.name} · ${room(r)}`),
+           h("p", { style: "margin:4px 0 0" }, "최초 입실 " + clock.format(new Date(r.entered)))]) : "",
+      st.waiting > 0 ? h("p", { class: "small" }, `처리 중 · ${st.waiting}건`) : "");
+  }
+  function drawTable() {
+    const rows = S.parts;
+    const arrived = rows.filter(r => r.entered).length;
+    banner.replaceChildren(h("span", {}, `전체 ${rows.length}명`), h("span", {}, `입실 ${arrived}명`), h("span", {}, `미입실 ${rows.length - arrived}명`));
+    const q = st.query.trim();
+    const visible = rows.filter(r => (r.name.includes(q) || (r.number ?? "").includes(q)) && (!st.filter || (st.filter === "입실" ? r.entered : !r.entered)));
+    tableBox.replaceChildren(visible.length ? h("div", { class: "tbl-wrap" }, h("table", { class: "tbl" },
+      h("thead", {}, h("tr", {}, ["이름", "수험번호", "학교", "생년월일", "고사실", "입실 상태"].map(t => h("th", {}, t)))),
+      h("tbody", {}, visible.map(r => h("tr", {}, h("td", {}, r.name), h("td", {}, r.number ?? "미발급"), h("td", {}, r.school), h("td", {}, r.birth),
+        h("td", {}, r.room ? r.room + "고사실" : "미배정"),
+        h("td", {}, r.entered ? ["입실 · " + clock.format(new Date(r.entered)), " ",
+          h("button", { class: "btn-sm red", disabled: st.waiting > 0, onclick: () => {
+            if (!confirm(`${r.name} (${r.school}, ${r.birth}) 학생의 입실을 취소하고 미입실로 되돌릴까요?`)) return;
+            enqueue({ id: r.id, cancelEntered: r.entered }); scanner.focus();
+          } }, "입실 취소")]
+          : h("button", { class: "btn-sm blue", disabled: st.waiting > 0, onclick: () => {
+            if (!confirm(`${r.name} (${r.school}, ${r.birth}) 학생을 수동 입실 처리할까요?`)) return;
+            enqueue({ id: r.id }); scanner.focus();
+          } }, "수동 입실"))))))) : h("p", { class: "muted" }, "조건에 맞는 참가자가 없습니다."));
+  }
+  async function startCamera() {
+    if (stream) return stopCamera();
+    try {
+      const jsQR = (await import("https://esm.sh/jsqr@1.4.0")).default;
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+      video.srcObject = stream; video.style.display = "block"; await video.play();
+      camBtn.textContent = "카메라 끄기";
+      const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const tick = () => {
+        if (!stream) return;
+        if (video.readyState >= 2) {
+          const w = video.videoWidth, hh = video.videoHeight, scale = Math.min(1, 640 / w);
+          canvas.width = w * scale; canvas.height = hh * scale;
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const code = jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" });
+          const now = Date.now();
+          if (code?.data && (code.data !== lastCode || now - lastAt > 3000)) {
+            lastCode = code.data; lastAt = now;
+            navigator.vibrate?.(80);
+            enqueue({ qr: code.data });
+          }
+        }
+        rafId = requestAnimationFrame(tick);
+      };
+      tick();
+    } catch (e) { console.error(e); alert("카메라를 열 수 없습니다. 브라우저의 카메라 권한을 확인해 주세요."); stopCamera(); }
+  }
+  function stopCamera() {
+    cancelAnimationFrame(rafId);
+    stream?.getTracks().forEach(t => t.stop()); stream = null;
+    video.style.display = "none"; camBtn.textContent = "📷 휴대폰 카메라로 스캔";
+  }
+  camBtn.onclick = startCamera;
+  const desk = h("div", {}, banner,
+    h("section", { class: "card", style: "margin-top:20px" }, h("h2", {}, "수험표 스캔"),
+      h("form", { class: "row", onsubmit: e => {
+        e.preventDefault();
+        if (!scanner.value.trim()) return;
+        enqueue({ qr: scanner.value }); scanner.value = ""; scanner.focus();
+      } }, scanner, h("button", { class: "btn" }, "입실 확인")),
+      h("p", { class: "small muted" }, "USB 스캐너는 키보드 모드로 연결하고 스캔 후 Enter를 보내도록 설정하세요. 휴대폰은 아래 카메라 버튼을 쓰면 됩니다."),
+      camBtn, video, resultBox),
+    h("section", { class: "card" }, h("h2", {}, "참가자 조회 · 수동 입실"),
+      h("div", { class: "row", style: "margin-bottom:12px" },
+        h("input", { class: "inp", type: "search", placeholder: "이름 또는 수험번호", oninput: e => { st.query = e.target.value; drawTable(); } }),
+        h("select", { class: "sel", onchange: e => { st.filter = e.target.value; drawTable(); } },
+          h("option", { value: "" }, "전체"), h("option", {}, "입실"), h("option", {}, "미입실"))),
+      tableBox));
+  let lastComp = null;
+  const update = () => {
+    const c = needComp(body); if (!c) { lastComp = null; return; }
+    if (lastComp !== c.id) { lastComp = c.id; st.result = null; body.replaceChildren(desk); drawResult(); setTimeout(() => scanner.focus(), 0); }
+    drawTable();
+  };
+  return { el, update, destroy: stopCamera };
+}
+
+/* ───────── 성적·시상 관리 ───────── */
+function scoresView() {
+  const st = { file: null, preview: null, msg: "", busy: false };
+  const roster = filteredRoster("results");
+  const body = h("div"), uploadCard = h("section", { class: "card" }), listCard = h("section", { class: "card" });
+  const el = h("div", { class: "page" }, h("h1", {}, "성적·시상 관리"), body);
+  const fileInput = h("input", { type: "file", accept: ".xlsx", "aria-label": "성적·시상 엑셀 파일", style: "display:block;margin-bottom:12px",
+    onchange: e => { st.file = e.target.files?.[0] ?? null; st.preview = null; st.msg = ""; drawUpload(); } });
+  const clean = v => String(v).normalize("NFKC").replace(/\s/g, "");
+  function match(lines) {
+    const numbers = new Map(S.parts.filter(s => s.number).map(s => [s.number, s]));
+    const names = new Map();
+    for (const s of S.parts) { const n = clean(s.name); if (!names.has(n)) names.set(n, []); names.get(n).push(s); }
+    const counts = new Map();
+    const rows = lines.map(line => {
+      const birth = birthDate(line.birth);
+      const cands = line.number ? [numbers.get(line.number)].filter(Boolean) : names.get(clean(line.name)) ?? [];
+      const hits = cands.filter(s => (!line.name || clean(s.name) === clean(line.name)) && (!line.birth || s.birth === birth));
+      const student = hits.length === 1 ? hits[0] : undefined;
+      let error = "";
+      if (!student) error = hits.length > 1 ? "동명이인입니다. 수험번호나 생년월일을 추가하세요." : "참가자 정보가 일치하지 않습니다.";
+      if (line.points && (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(line.points) || !Number.isFinite(Number(line.points)))) error = "점수를 숫자로 입력하세요.";
+      if (student) counts.set(student.id, (counts.get(student.id) ?? 0) + 1);
+      return { line, student, error, score: line.points ? Number(line.points) : student?.score ?? null, award: line.award || student?.award || "" };
+    });
+    for (const r of rows) if (r.student && counts.get(r.student.id) > 1) r.error = "한 학생이 파일에 여러 번 있습니다.";
+    return rows;
+  }
+  async function doPreview() {
+    st.busy = true; st.msg = ""; drawUpload();
+    try { st.preview = match(await readScoreLines(st.file)); } catch (e) { st.preview = null; st.msg = e.message || "다시 시도해 주세요."; }
+    st.busy = false; drawUpload();
+  }
+  async function doSave() {
+    const c = comp();
+    st.busy = true; drawUpload();
+    try {
+      const rows = match(st.preview.map(r => r.line));
+      if (rows.some(r => r.error)) throw Error("명단이나 결과가 변경됐습니다. 미리보기를 다시 확인하세요.");
+      await commitInChunks(rows.map(r => b => b.update(doc(partsCol(c.id), r.student.id), { score: r.score, award: r.award })));
+      st.msg = rows.length + "명의 점수·시상내역을 저장했습니다."; st.preview = null;
+    } catch (e) { st.msg = e.message || "저장하지 못했습니다."; }
+    st.busy = false; drawUpload();
+  }
+  function drawUpload() {
+    fileInput.disabled = st.busy;
+    const p = st.preview;
+    uploadCard.replaceChildren(h("h2", {}, "성적·시상 엑셀 업로드"),
+      h("p", { class: "small" }, "수험번호 또는 학생이름, 점수, 시상내역 열이 필요합니다. 동명이인은 수험번호나 생년월일로 구분하세요. 빈 점수·시상내역 칸은 기존 값을 유지합니다."),
+      fileInput, h("button", { class: "btn", disabled: !st.file || st.busy, onclick: doPreview }, "미리보기"),
+      p ? h("div", { style: "margin-top:16px" }, h("h3", {}, `반영할 결과 · ${p.length}행`),
+        h("div", { class: "tbl-wrap" }, h("table", { class: "tbl" },
+          h("thead", {}, h("tr", {}, ["엑셀 행", "학생이름", "수험번호", "점수", "시상내역", "확인 사항"].map(t => h("th", {}, t)))),
+          h("tbody", {}, p.map(r => h("tr", {}, h("td", {}, `${r.line.sheet} · ${r.line.line}`), h("td", {}, r.student?.name || r.line.name),
+            h("td", {}, r.student?.number || r.line.number || "—"), h("td", {}, r.score ?? "—"), h("td", {}, r.award || "—"), h("td", {}, r.error || "반영 가능")))))),
+        h("button", { class: "btn", style: "margin-top:12px", disabled: st.busy || p.some(r => r.error), onclick: doSave }, "결과 저장")) : "",
+      h("p", { class: "msg", role: "status" }, st.busy ? "처리 중…" : st.msg));
+  }
+  drawUpload();
+  let lastComp = null;
+  const update = () => {
+    const c = needComp(body); if (!c) { lastComp = null; return; }
+    if (lastComp !== c.id) { lastComp = c.id; st.preview = null; st.msg = ""; drawUpload(); body.replaceChildren(uploadCard, listCard); }
+    listCard.replaceChildren(h("h2", {}, `등록된 참가자 · ${S.parts.length}명`), roster.el);
+    roster.set(S.parts);
+  };
+  return { el, update };
+}
+
+/* ───────── 통계 및 결산 ───────── */
+function reportsView() {
+  return { el: h("div", { class: "page" }, h("h1", {}, "통계 및 결산"), h("p", { class: "muted" }, "기능을 준비 중입니다.")) };
+}
+
+/* ───────── 환경 설정 ───────── */
+function settingsView() {
+  const listBox = h("ul", { style: "list-style:none;padding:0;margin:16px 0 0" });
+  const msg = h("p", { class: "msg", role: "status" });
+  const id = h("input", { class: "inp", required: true, pattern: "[A-Za-z0-9_\\-]{3,32}", style: "display:block;margin-top:4px" });
+  const pw = h("input", { class: "inp", type: "password", required: true, minlength: 7, maxlength: 128, autocomplete: "new-password", style: "display:block;margin-top:4px" });
+  const btn = h("button", { class: "btn" }, "조회 계정 추가");
+  async function loadViewers() {
+    try {
+      const snap = await getDocs(query(collection(db, "users"), where("role", "==", "viewer")));
+      const names = snap.docs.map(d => ({ uid: d.id, username: d.data().username })).sort((a, b) => a.username.localeCompare(b.username));
+      listBox.replaceChildren(...names.map(v => h("li", { class: "row", style: "justify-content:space-between;border-bottom:1px solid #e2e8f0;padding:8px 0" }, v.username,
+        h("button", { class: "btn-sm red", onclick: async () => {
+          if (!confirm(v.username + " 계정의 접속 권한을 해제할까요?")) return;
+          try { await deleteDoc(doc(db, "users", v.uid)); loadViewers(); } catch { alert("해제하지 못했습니다."); }
+        } }, "권한 해제"))));
+      if (!names.length) listBox.replaceChildren(h("li", { class: "muted" }, "등록된 조회 계정이 없습니다."));
+    } catch (e) { console.error(e); listBox.replaceChildren(h("li", { class: "red" }, "목록을 불러오지 못했습니다.")); }
+  }
+  const form = h("form", { class: "row", style: "align-items:flex-end", onsubmit: async e => {
+    e.preventDefault(); msg.textContent = "";
+    const username = id.value.trim().toLowerCase();
+    if (!/^[a-z0-9_-]{3,32}$/.test(username) || pw.value.length < 7) return msg.textContent = "아이디 또는 비밀번호 형식을 확인해 주세요.";
+    btn.disabled = true;
+    const second = initializeApp(firebaseConfig, "viewer-" + Date.now());
+    try {
+      const cred = await createUserWithEmailAndPassword(getAuth(second), username + USER_DOMAIN, pw.value);
+      await setDoc(doc(db, "users", cred.user.uid), { username, role: "viewer" });
+      await signOut(getAuth(second));
+      msg.textContent = username + " 조회 계정을 만들었습니다."; id.value = ""; pw.value = ""; loadViewers();
+    } catch (err) {
+      console.error(err);
+      msg.textContent = err.code === "auth/email-already-in-use" ? "이미 있는 아이디입니다. 권한을 해제한 아이디는 다른 이름으로 만들어 주세요." : "만들지 못했습니다. 다시 시도해 주세요.";
+    } finally { deleteApp(second); btn.disabled = false; }
+  } }, h("label", {}, "아이디 (영문·숫자·밑줄·하이픈 3~32자)", id), h("label", {}, "비밀번호 (7자 이상)", pw), btn);
+
+  const impMsg = h("p", { class: "msg", role: "status" });
+  const impFile = h("input", { type: "file", accept: ".json", style: "display:block;margin:10px 0" });
+  const impBtn = h("button", { class: "btn" }, "가져오기");
+  impBtn.onclick = async () => {
+    const f = impFile.files?.[0]; if (!f) return impMsg.textContent = "파일을 선택해 주세요.";
+    impBtn.disabled = true; impMsg.textContent = "가져오는 중…";
+    try {
+      const data = JSON.parse(await f.text());
+      let added = 0;
+      for (const c of data.competitions) {
+        if (S.comps.some(x => x.name === c.name && x.date === c.date)) { impMsg.textContent = `「${c.name}」 대회는 이미 있어서 건너뜁니다.`; continue; }
+        const ref = await addDoc(collection(db, "competitions"), { name: c.name, date: c.date, venue: c.venue, createdAt: serverTimestamp() });
+        await commitInChunks(c.participants.map(p => b => b.set(doc(partsCol(ref.id)), p)));
+        added += c.participants.length;
+        selectComp(ref.id);
+      }
+      impMsg.textContent = `기존 데이터를 가져왔습니다. 참가자 ${added}명.`;
+    } catch (e) { console.error(e); impMsg.textContent = "가져오지 못했습니다. 파일을 확인해 주세요."; }
+    impBtn.disabled = false;
+  };
+  loadViewers();
+  return { el: h("div", { class: "page" }, h("h1", {}, "환경 설정"),
+    h("section", { class: "card" }, h("h2", {}, "운영위원 조회 계정"), form, msg, listBox),
+    h("section", { class: "card" }, h("h2", {}, "기존 데이터 가져오기"),
+      h("p", { class: "small muted" }, "예전 프로그램(amc-one)에서 옮긴 데이터 파일(.json)을 한 번만 올리면 됩니다. 이미 뽑아 둔 수험표 QR도 그대로 쓸 수 있습니다."),
+      impFile, impBtn, impMsg)), noCompBar: true };
+}
+
+/* ───────── 운영위원 조회 ───────── */
+function viewerView() {
+  const st = { query: "" };
+  const box = h("div");
+  const el = h("main", { style: "max-width:900px;margin:0 auto;padding:20px" },
+    h("header", { class: "row", style: "justify-content:space-between;margin-bottom:18px" },
+      h("h1", { style: "font-size:24px" }, "AMC ONE 운영위원 조회"),
+      h("div", { class: "row" }, S.role === "admin" ? h("a", { href: "#/" }, "관리자 화면") : "",
+        h("button", { class: "btn-sm", onclick: () => signOut(auth) }, "로그아웃"))), box);
+  const list = h("div");
+  const nav = h("nav", { class: "chips", style: "margin-bottom:14px" });
+  const info = h("p");
+  const banner = h("div", { class: "banner", style: "font-size:16px" });
+  const search = h("input", { class: "inp", type: "search", style: "width:100%;margin-bottom:14px", placeholder: "이름·수험번호·학교·접수처 검색",
+    oninput: e => { st.query = e.target.value; drawList(); } });
+  function drawList() {
+    const rows = S.parts, q = st.query.trim();
+    const found = rows.filter(r => [r.name, r.number ?? "", r.school, r.location ?? ""].some(v => v.includes(q)));
+    banner.textContent = `참가 ${rows.length}명 · 입실 ${rows.filter(r => r.entered).length}명`;
+    list.replaceChildren(
+      found.length ? h("ul", { class: "vlist" }, found.map(r => h("li", {},
+        h("div", { class: "row", style: "justify-content:space-between" }, h("strong", {}, r.name), h("span", {}, r.room ? r.room + "고사실" : "고사실 미배정")),
+        h("p", {}, `${r.school} ${r.grade} · ${r.number || "수험번호 미발급"}`),
+        h("p", {}, `${r.kind} · ${r.location || "접수처 미기재"}`),
+        h("p", {}, `${r.paid ? "입금 확인" : "입금 미확인"} · ${r.entered ? "입실 완료" : "미입실"}`),
+        h("p", {}, `점수 ${r.score ?? "—"} · 시상 ${r.award || "—"}`)))) : h("p", { class: "muted" }, "조회된 학생이 없습니다."));
+  }
+  const update = () => {
+    if (!S.compsReady) return box.replaceChildren(h("p", { class: "muted" }, "명단을 불러오는 중…"));
+    const c = comp();
+    if (!c) return box.replaceChildren(h("p", {}, "등록된 대회가 없습니다."));
+    nav.replaceChildren(...S.comps.map(x => h("button", { class: "chip" + (x.id === c.id ? " on" : ""), onclick: () => selectComp(x.id) }, x.name)));
+    info.textContent = `${c.date} · ${c.venue}`;
+    if (!box.contains(list)) box.replaceChildren(nav, info, banner, search, list);
+    drawList();
+  };
+  return { el, update };
+}
+
+/* ───────── 시작 ───────── */
+window.addEventListener("hashchange", render);
+if (configured) {
+  onAuthStateChanged(auth, async user => {
+    if (S.settingUp) return;
+    S.user = user; S.role = null;
+    if (user) {
+      try { S.role = (await getDoc(doc(db, "users", user.uid))).data()?.role ?? null; } catch { S.role = null; }
+      if (!S.role) { await signOut(auth); alert("접속 권한이 없는 계정입니다. 관리자에게 문의해 주세요."); return; }
+    }
+    S.authReady = true;
+    if (S.role) watchComps(); else { unsubComps?.(); unsubParts?.(); unsubComps = unsubParts = null; watchingFor = null; S.comps = []; S.parts = []; S.compsReady = false; }
+    render();
+  });
+} else render();

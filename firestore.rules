@@ -1,0 +1,41 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function me() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function isUser() { return signedIn() && exists(me()); }
+    function isAdmin() { return isUser() && get(me()).data.role == 'admin'; }
+    function setupPath() { return /databases/$(database)/documents/meta/setup; }
+
+    // 최초 관리자 1회 생성 여부 표시
+    match /meta/setup {
+      allow read: if true;
+      allow create: if signedIn() && !exists(setupPath())
+        && getAfter(me()).data.role == 'admin';
+    }
+
+    // 계정 역할 (admin / viewer)
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if (isAdmin() && request.resource.data.role == 'viewer')
+        || (signedIn() && request.auth.uid == uid && request.resource.data.role == 'admin'
+            && !exists(setupPath()) && existsAfter(setupPath()));
+      allow delete: if isAdmin() && resource.data.role == 'viewer';
+      allow update: if false;
+    }
+
+    // 대회 · 참가자 : 로그인한 계정만 조회, 관리자만 수정
+    match /competitions/{cid} {
+      allow read: if isUser();
+      allow write: if isAdmin();
+      match /participants/{pid} {
+        allow read: if isUser();
+        allow write: if isAdmin();
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
