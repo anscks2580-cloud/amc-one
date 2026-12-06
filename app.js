@@ -1,9 +1,10 @@
 import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, createUserWithEmailAndPassword }
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, createUserWithEmailAndPassword,
+  updatePassword, reauthenticateWithCredential, EmailAuthProvider }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, getDoc, getDocs, writeBatch, runTransaction,
   query, where, setDoc, deleteDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
-import { firebaseConfig } from "./firebase-config.js?v=5";
+import { firebaseConfig } from "./firebase-config.js?v=6";
 
 /* ───────── 공통 도구 ───────── */
 const LIVE_PROPS = new Set(["value", "checked", "disabled", "selected", "indeterminate"]);
@@ -232,13 +233,15 @@ const S = {
   parts: [], partsReady: false,
 };
 let unsubComps = null, unsubParts = null;
+const isManager = () => S.role === "admin" || S.role === "demo";
 const comp = () => S.comps.find(c => c.id === S.compId) || S.comps[0] || null;
 const partsCol = cid => collection(db, "competitions", cid, "participants");
 
 function watchComps() {
   unsubComps?.(); unsubComps = null;
   if (!S.role) return;
-  unsubComps = onSnapshot(collection(db, "competitions"), snap => {
+  const compQuery = S.role === "demo" ? query(collection(db, "competitions"), where("demo", "==", true)) : collection(db, "competitions");
+  unsubComps = onSnapshot(compQuery, snap => {
     S.comps = snap.docs.map(d => ({ id: d.id, ...d.data() }))
       .sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt?.seconds ?? 0).localeCompare(String(a.createdAt?.seconds ?? 0)));
     S.compsReady = true;
@@ -282,8 +285,8 @@ function render() {
   if (!S.authReady) { $app.replaceChildren(h("p", { class: "loading" }, "불러오는 중…")); return; }
   let r = route();
   if (!S.user || !S.role) return mount(loginView());
-  if (S.role !== "admin" && r !== "view") { location.hash = "#/view"; return; }
-  if (r === "login") { location.hash = S.role === "admin" ? "#/" : "#/view"; return; }
+  if (!isManager() && r !== "view") { location.hash = "#/view"; return; }
+  if (r === "login") { location.hash = isManager() ? "#/" : "#/view"; return; }
   const views = { "": dashboardView, competitions: competitionsView, participants: participantsView, payments: paymentsView,
     rooms: roomsView, tickets: ticketsView, attendance: attendanceView, scores: scoresView, reports: reportsView,
     settings: settingsView, view: viewerView };
@@ -299,7 +302,7 @@ function mount(v) {
 function layout(r, view) {
   const inner = view();
   const compBox = h("div", { class: "row" });
-  const top = h("header", { class: "top" }, compBox, h("div", { class: "who" }, "관리자"));
+  const top = h("header", { class: "top" }, compBox, h("div", { class: "who" }, S.role === "demo" ? "체험 계정" : "관리자"));
   const side = h("aside", { class: "side" });
   const curLabel = (MENUS.find(([k]) => k === r) ?? MENUS[0])[1];
   side.append(
@@ -446,7 +449,7 @@ function competitionsView() {
     if (S.comps.some(c => c.name === n && c.date === d)) return msg.textContent = "같은 이름과 개최일의 대회가 이미 있습니다.";
     btn.disabled = true;
     try {
-      const ref = await addDoc(collection(db, "competitions"), { name: n, date: d, venue: v, createdAt: serverTimestamp() });
+      const ref = await addDoc(collection(db, "competitions"), { name: n, date: d, venue: v, createdAt: serverTimestamp(), ...(S.role === "demo" ? { demo: true } : {}) });
       name.value = ""; date.value = ""; msg.textContent = "대회를 등록했습니다.";
       selectComp(ref.id);
     } catch { msg.textContent = "저장하지 못했습니다. 다시 시도해 주세요."; }
@@ -1055,41 +1058,112 @@ function reportsView() {
 }
 
 /* ───────── 환경 설정 ───────── */
+const ROLE_LABEL = { viewer: "조회 전용", demo: "체험(심사용)" };
+const DEMO_LAST = ["김", "이", "박", "최", "정", "강", "조", "윤", "장", "임", "한", "오"];
+const DEMO_FIRST = ["하늘", "바다", "가람", "나래", "다온", "라온", "보람", "새봄", "솔빛", "아름", "예솔", "한결"];
+function demoParticipants() {
+  const schools = [["체험초등학교", 4], ["체험초등학교", 5], ["체험초등학교", 6], ["체험중학교", 1], ["체험중학교", 2], ["체험중학교", 3]];
+  return Array.from({ length: 12 }, (_, i) => {
+    const [school, g] = schools[i % schools.length];
+    const year = school.includes("초") ? 2026 - (g + 6) : 2026 - (g + 12);
+    return {
+      fileHash: "demo", source: "demo:" + (i + 1), name: DEMO_LAST[i] + DEMO_FIRST[i], gender: i % 2 ? "여" : "남",
+      birth: `${year}-${String((i % 12) + 1).padStart(2, "0")}-${String(10 + i).padStart(2, "0")}`,
+      school, grade: g + "학년", guardian: DEMO_LAST[i] + "보호자", phone: "010-0000-" + String(1001 + i),
+      kind: i % 3 ? "학원 접수" : "개인 접수", location: i % 3 ? "체험수학학원" : "체험 접수처",
+      paid: i % 4 !== 0, room: null, number: null, token: null, entered: null, method: null, score: null, award: "",
+    };
+  });
+}
 function settingsView() {
+  const page = h("div", { class: "page" }, h("h1", {}, "환경 설정"));
+  const card = (title, ...kids) => h("section", { class: "card" }, h("h2", {}, title), ...kids);
+
+  // 내 비밀번호 바꾸기 (관리자·조회 계정)
+  const cur = h("input", { class: "inp", type: "password", autocomplete: "current-password", required: true, style: "display:block;margin-top:4px" });
+  const nw = h("input", { class: "inp", type: "password", autocomplete: "new-password", required: true, minlength: 10, style: "display:block;margin-top:4px" });
+  const nw2 = h("input", { class: "inp", type: "password", autocomplete: "new-password", required: true, minlength: 10, style: "display:block;margin-top:4px" });
+  const pwMsg = h("p", { class: "msg", role: "status" });
+  const pwBtn = h("button", { class: "btn" }, "비밀번호 바꾸기");
+  const pwForm = h("form", { class: "row", style: "align-items:flex-end", onsubmit: async e => {
+    e.preventDefault(); pwMsg.textContent = "";
+    if (nw.value !== nw2.value) return pwMsg.textContent = "새 비밀번호가 서로 다릅니다.";
+    if (nw.value.length < 10 || !/[A-Za-z]/.test(nw.value) || !/\d/.test(nw.value)) return pwMsg.textContent = "새 비밀번호는 영문과 숫자를 섞어 10자 이상으로 정해 주세요.";
+    pwBtn.disabled = true;
+    try {
+      const user = auth.currentUser;
+      await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, cur.value));
+      await updatePassword(user, nw.value);
+      cur.value = nw.value = nw2.value = "";
+      pwMsg.textContent = "비밀번호를 바꿨습니다. 다음 로그인부터 새 비밀번호를 쓰세요.";
+    } catch (err) {
+      console.error(err);
+      pwMsg.textContent = /wrong-password|invalid-credential/.test(err.code) ? "지금 비밀번호가 맞지 않습니다." : "바꾸지 못했습니다. 다시 시도해 주세요.";
+    }
+    pwBtn.disabled = false;
+  } }, h("label", {}, "지금 비밀번호", cur), h("label", {}, "새 비밀번호 (영문+숫자 10자 이상)", nw), h("label", {}, "새 비밀번호 확인", nw2), pwBtn);
+
+  if (S.role === "demo") {
+    page.append(card("체험 계정 안내",
+      h("p", {}, "이 계정은 앱 심사·체험용 계정입니다. 실제 대회 정보는 보이지 않고, 「체험용」 대회 안에서 모든 관리 기능(참가자 엑셀 접수, 재료비, 고사실 배정, 수험표 발급, QR 입실, 성적 등록)을 자유롭게 써 볼 수 있습니다."),
+      h("p", { class: "small muted" }, "This is a demo/reviewer account. Real competition data is hidden; every admin feature can be tried inside the demo competition.")));
+    return { el: page, noCompBar: true };
+  }
+
+  // 계정 관리 (관리자)
   const listBox = h("ul", { style: "list-style:none;padding:0;margin:16px 0 0" });
   const msg = h("p", { class: "msg", role: "status" });
   const id = h("input", { class: "inp", required: true, pattern: "[A-Za-z0-9_\\-]{3,32}", style: "display:block;margin-top:4px" });
-  const pw = h("input", { class: "inp", type: "password", required: true, minlength: 7, maxlength: 128, autocomplete: "new-password", style: "display:block;margin-top:4px" });
-  const btn = h("button", { class: "btn" }, "조회 계정 추가");
-  async function loadViewers() {
+  const pw = h("input", { class: "inp", type: "password", required: true, minlength: 10, maxlength: 128, autocomplete: "new-password", style: "display:block;margin-top:4px" });
+  const roleSel = h("select", { class: "sel", style: "display:block;margin-top:4px" },
+    h("option", { value: "viewer" }, "조회 전용 (운영위원)"), h("option", { value: "demo" }, "체험 계정 (앱 심사용)"));
+  const btn = h("button", { class: "btn" }, "계정 추가");
+  async function loadAccounts() {
     try {
-      const snap = await getDocs(query(collection(db, "users"), where("role", "==", "viewer")));
-      const names = snap.docs.map(d => ({ uid: d.id, username: d.data().username })).sort((a, b) => a.username.localeCompare(b.username));
-      listBox.replaceChildren(...names.map(v => h("li", { class: "row", style: "justify-content:space-between;border-bottom:1px solid #e2e8f0;padding:8px 0" }, v.username,
+      const snap = await getDocs(query(collection(db, "users"), where("role", "in", ["viewer", "demo"])));
+      const list = snap.docs.map(d => ({ uid: d.id, ...d.data() })).sort((a, b) => a.username.localeCompare(b.username));
+      listBox.replaceChildren(...list.map(v => h("li", { class: "row", style: "justify-content:space-between;border-bottom:1px solid #e2e8f0;padding:8px 0" },
+        h("span", {}, v.username, " ", h("span", { class: "small muted" }, "· " + (ROLE_LABEL[v.role] ?? v.role))),
         h("button", { class: "btn-sm red", onclick: async () => {
           if (!confirm(v.username + " 계정의 접속 권한을 해제할까요?")) return;
-          try { await deleteDoc(doc(db, "users", v.uid)); loadViewers(); } catch { alert("해제하지 못했습니다."); }
+          try { await deleteDoc(doc(db, "users", v.uid)); loadAccounts(); } catch { alert("해제하지 못했습니다."); }
         } }, "권한 해제"))));
-      if (!names.length) listBox.replaceChildren(h("li", { class: "muted" }, "등록된 조회 계정이 없습니다."));
+      if (!list.length) listBox.replaceChildren(h("li", { class: "muted" }, "등록된 계정이 없습니다."));
     } catch (e) { console.error(e); listBox.replaceChildren(h("li", { class: "red" }, "목록을 불러오지 못했습니다.")); }
   }
   const form = h("form", { class: "row", style: "align-items:flex-end", onsubmit: async e => {
     e.preventDefault(); msg.textContent = "";
     const username = id.value.trim().toLowerCase();
-    if (!/^[a-z0-9_-]{3,32}$/.test(username) || pw.value.length < 7) return msg.textContent = "아이디 또는 비밀번호 형식을 확인해 주세요.";
+    if (!/^[a-z0-9_-]{3,32}$/.test(username)) return msg.textContent = "아이디 형식을 확인해 주세요.";
+    if (pw.value.length < 10 || !/[A-Za-z]/.test(pw.value) || !/\d/.test(pw.value)) return msg.textContent = "비밀번호는 영문과 숫자를 섞어 10자 이상으로 정해 주세요.";
     btn.disabled = true;
-    const second = initializeApp(firebaseConfig, "viewer-" + Date.now());
+    const second = initializeApp(firebaseConfig, "acct-" + Date.now());
     try {
       const cred = await createUserWithEmailAndPassword(getAuth(second), username + USER_DOMAIN, pw.value);
-      await setDoc(doc(db, "users", cred.user.uid), { username, role: "viewer" });
+      await setDoc(doc(db, "users", cred.user.uid), { username, role: roleSel.value });
       await signOut(getAuth(second));
-      msg.textContent = username + " 조회 계정을 만들었습니다."; id.value = ""; pw.value = ""; loadViewers();
+      msg.textContent = `${username} 계정(${ROLE_LABEL[roleSel.value]})을 만들었습니다.`; id.value = ""; pw.value = ""; loadAccounts();
     } catch (err) {
       console.error(err);
       msg.textContent = err.code === "auth/email-already-in-use" ? "이미 있는 아이디입니다. 권한을 해제한 아이디는 다른 이름으로 만들어 주세요." : "만들지 못했습니다. 다시 시도해 주세요.";
     } finally { deleteApp(second); btn.disabled = false; }
-  } }, h("label", {}, "아이디 (영문·숫자·밑줄·하이픈 3~32자)", id), h("label", {}, "비밀번호 (7자 이상)", pw), btn);
+  } }, h("label", {}, "아이디 (영문·숫자 3~32자)", id), h("label", {}, "비밀번호 (영문+숫자 10자 이상)", pw), h("label", {}, "계정 종류", roleSel), btn);
 
+  // 체험용 대회 데이터
+  const demoMsg = h("p", { class: "msg", role: "status" });
+  const demoBtn = h("button", { class: "btn" }, "체험용 대회 만들기");
+  demoBtn.onclick = async () => {
+    if (S.comps.some(c => c.demo)) return demoMsg.textContent = "체험용 대회가 이미 있습니다. 대회 선택에서 「[체험용]」 대회를 고르면 됩니다.";
+    demoBtn.disabled = true; demoMsg.textContent = "만드는 중…";
+    try {
+      const ref = await addDoc(collection(db, "competitions"), { name: "[체험용] AMC 체험 대회", date: "2027-11-14", venue: "체험중학교", demo: true, createdAt: serverTimestamp() });
+      await commitInChunks(demoParticipants().map(p => b => b.set(doc(partsCol(ref.id)), p)));
+      demoMsg.textContent = "체험용 대회와 가짜 학생 12명을 만들었습니다. 체험 계정은 이 대회만 볼 수 있습니다.";
+    } catch (e) { console.error(e); demoMsg.textContent = "만들지 못했습니다. 보안 규칙이 최신인지 확인해 주세요."; }
+    demoBtn.disabled = false;
+  };
+
+  // 기존 데이터 가져오기
   const impMsg = h("p", { class: "msg", role: "status" });
   const impFile = h("input", { type: "file", accept: ".json", style: "display:block;margin:10px 0" });
   const impBtn = h("button", { class: "btn" }, "가져오기");
@@ -1110,12 +1184,15 @@ function settingsView() {
     } catch (e) { console.error(e); impMsg.textContent = "가져오지 못했습니다. 파일을 확인해 주세요."; }
     impBtn.disabled = false;
   };
-  loadViewers();
-  return { el: h("div", { class: "page" }, h("h1", {}, "환경 설정"),
-    h("section", { class: "card" }, h("h2", {}, "운영위원 조회 계정"), form, msg, listBox),
-    h("section", { class: "card" }, h("h2", {}, "기존 데이터 가져오기"),
+  loadAccounts();
+  page.append(
+    card("내 비밀번호 바꾸기", pwForm, pwMsg),
+    card("계정 관리", h("p", { class: "small muted" }, "조회 전용: 명단·입실 현황만 봅니다. 체험 계정: 「체험용」 대회 안에서만 모든 관리 기능을 쓸 수 있고 실제 대회 정보는 보이지 않습니다 (앱스토어·플레이스토어 심사용)."), form, msg, listBox),
+    card("체험용 대회 (심사용 가짜 데이터)", h("p", { class: "small muted" }, "체험 계정이 쓸 가짜 대회와 학생 12명을 만듭니다. 실제 학생 정보는 들어가지 않습니다."), demoBtn, demoMsg),
+    card("기존 데이터 가져오기",
       h("p", { class: "small muted" }, "예전 프로그램(amc-one)에서 옮긴 데이터 파일(.json)을 한 번만 올리면 됩니다. 이미 뽑아 둔 수험표 QR도 그대로 쓸 수 있습니다."),
-      impFile, impBtn, impMsg)), noCompBar: true };
+      impFile, impBtn, impMsg));
+  return { el: page, noCompBar: true };
 }
 
 /* ───────── 운영위원 조회 ───────── */
@@ -1125,7 +1202,7 @@ function viewerView() {
   const el = h("main", { class: "viewer" },
     h("header", { class: "row", style: "justify-content:space-between;margin-bottom:18px" },
       h("h1", { style: "font-size:24px" }, "AMC ONE 운영위원 조회"),
-      h("div", { class: "row" }, S.role === "admin" ? h("a", { href: "#/" }, "관리자 화면") : "",
+      h("div", { class: "row" }, isManager() ? h("a", { href: "#/" }, "관리자 화면") : "",
         h("button", { class: "btn-sm", onclick: () => signOut(auth) }, "로그아웃"))), box);
   const list = h("div");
   const nav = h("nav", { class: "chips", style: "margin-bottom:14px" });

@@ -4,7 +4,12 @@ service cloud.firestore {
     function signedIn() { return request.auth != null; }
     function me() { return /databases/$(database)/documents/users/$(request.auth.uid); }
     function isUser() { return signedIn() && exists(me()); }
-    function isAdmin() { return isUser() && get(me()).data.role == 'admin'; }
+    function role() { return get(me()).data.role; }
+    function isAdmin() { return isUser() && role() == 'admin'; }
+    function isViewer() { return isUser() && role() == 'viewer'; }
+    // 체험(심사용) 계정: 「체험용」 대회(demo == true) 안에서만 관리 기능 사용
+    function isDemo() { return isUser() && role() == 'demo'; }
+    function compIsDemo(cid) { return get(/databases/$(database)/documents/competitions/$(cid)).data.demo == true; }
     function setupPath() { return /databases/$(database)/documents/meta/setup; }
 
     // 최초 관리자 1회 생성 여부 표시
@@ -14,23 +19,28 @@ service cloud.firestore {
         && getAfter(me()).data.role == 'admin';
     }
 
-    // 계정 역할 (admin / viewer)
+    // 계정 역할 (admin / viewer / demo)
     match /users/{uid} {
       allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
-      allow create: if (isAdmin() && request.resource.data.role == 'viewer')
+      allow create: if (isAdmin() && request.resource.data.role in ['viewer', 'demo'])
         || (signedIn() && request.auth.uid == uid && request.resource.data.role == 'admin'
             && !exists(setupPath()) && existsAfter(setupPath()));
-      allow delete: if isAdmin() && resource.data.role == 'viewer';
+      allow delete: if isAdmin() && resource.data.role in ['viewer', 'demo'];
       allow update: if false;
     }
 
-    // 대회 · 참가자 : 로그인한 계정만 조회, 관리자만 수정
+    // 대회
     match /competitions/{cid} {
-      allow read: if isUser();
-      allow write: if isAdmin();
+      allow read: if isAdmin() || isViewer() || (isDemo() && resource.data.demo == true);
+      allow create: if isAdmin() || (isDemo() && request.resource.data.demo == true);
+      allow update: if isAdmin()
+        || (isDemo() && resource.data.demo == true && request.resource.data.demo == true);
+      allow delete: if isAdmin() || (isDemo() && resource.data.demo == true);
+
+      // 참가자
       match /participants/{pid} {
-        allow read: if isUser();
-        allow write: if isAdmin();
+        allow read: if isAdmin() || isViewer() || (isDemo() && compIsDemo(cid));
+        allow write: if isAdmin() || (isDemo() && compIsDemo(cid));
       }
     }
 
