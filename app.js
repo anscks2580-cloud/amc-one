@@ -481,7 +481,17 @@ function competitionsView() {
         editor("고사장", "text", c.venue, async v => {
           if (!v) return "고사장 이름을 입력해 주세요.";
           try { await updateDoc(doc(db, "competitions", c.id), { venue: v }); } catch { return "저장하지 못했습니다."; }
-        })))));
+        }),
+        // 참가자가 한 명도 없는 대회만 지울 수 있음 (잘못 만든 대회 정리용)
+        S.role === "admin" ? h("button", { class: "btn", style: "color:#b91c1c", onclick: async e => {
+          const b = e.target; b.disabled = true;
+          try {
+            const n = (await getDocs(partsCol(c.id))).size;
+            if (n) alert(`참가자가 ${n}명 있는 대회는 지울 수 없습니다. 참가자를 먼저 정리해 주세요.`);
+            else if (confirm(`「${c.name}」 (${c.date}) 대회를 지울까요?\n참가자가 없는 빈 대회입니다. 지우면 되돌릴 수 없습니다.`)) await deleteDoc(doc(db, "competitions", c.id));
+          } catch { alert("지우지 못했습니다."); }
+          b.disabled = false;
+        } }, "빈 대회 삭제") : ""))));
   };
   return { el, update, noCompBar: true };
 }
