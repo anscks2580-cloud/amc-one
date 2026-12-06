@@ -1,0 +1,22 @@
+{
+  "appId": "kr.co.fanmath.amc",
+  "appName": "AMC",
+  "webDir": "www",
+  "server": {
+    "url": "https://anscks2580-cloud.github.io/amc-one/",
+    "errorPath": "offline.html",
+    "allowNavigation": ["anscks2580-cloud.github.io"]
+  },
+  "appendUserAgent": "AMCApp",
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "native",
+      "initialViewportFitValueHint": "cover",
+      "style": "DARK"
+    }
+  }
+}

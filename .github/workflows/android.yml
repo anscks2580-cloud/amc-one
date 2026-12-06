@@ -1,0 +1,59 @@
+name: 안드로이드 앱 빌드
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: 앱 의존성 설치·동기화
+        working-directory: app
+        run: |
+          npm ci --no-audit --no-fund
+          npx cap sync android
+
+      - name: AAB 빌드 (서명 전)
+        working-directory: app/android
+        env:
+          AMC_VERSION_CODE: ${{ github.run_number }}
+          AMC_VERSION_NAME: 1.0.${{ github.run_number }}
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          ./gradlew bundleRelease --no-daemon --stacktrace 2>&1 | tee ../../build.log
+
+      - name: 결과를 android-build 브랜치에 올리기
+        if: always()
+        run: |
+          mkdir out
+          cp build.log out/ 2>/dev/null || echo "로그 없음" > out/build.log
+          cp app/android/app/build/outputs/bundle/release/app-release.aab "out/AMC-${{ github.run_number }}-unsigned.aab" 2>/dev/null || true
+          echo "run=${{ github.run_number }} status=${{ job.status }} sha=${{ github.sha }}" > out/result.txt
+          cd out
+          git init -q -b android-build
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A
+          git commit -q -m "빌드 ${{ github.run_number }}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}" android-build
