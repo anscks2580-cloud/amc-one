@@ -3,7 +3,7 @@ import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, creat
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, getDoc, getDocs, writeBatch, runTransaction,
   query, where, setDoc, deleteDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
-import { firebaseConfig } from "./firebase-config.js?v=4";
+import { firebaseConfig } from "./firebase-config.js?v=5";
 
 /* ───────── 공통 도구 ───────── */
 const LIVE_PROPS = new Set(["value", "checked", "disabled", "selected", "indeterminate"]);
@@ -59,7 +59,21 @@ function labelTables(root) {
 const DEFAULT_VENUE = "신성중학교";
 const USER_DOMAIN = "@amc-one.local";
 
-function download(blob, filename) {
+// 안드로이드·아이폰 앱 안에서 열렸는지 (앱에서는 파일을 '공유' 창으로 저장)
+const NATIVE = !!window.Capacitor?.isNativePlatform?.();
+async function download(blob, filename) {
+  if (NATIVE) {
+    try {
+      const b64 = await new Promise((ok, fail) => {
+        const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1]); r.onerror = fail; r.readAsDataURL(blob);
+      });
+      const { uri } = await window.Capacitor.nativePromise("Filesystem", "writeFile", { path: filename, data: b64, directory: "CACHE" });
+      await window.Capacitor.nativePromise("Share", "share", { title: filename, files: [uri], dialogTitle: "저장하거나 보낼 곳을 고르세요" });
+    } catch (e) {
+      if (!/cancel/i.test(String(e?.message ?? e))) { console.error(e); alert("파일을 저장하지 못했습니다. 다시 시도해 주세요."); }
+    }
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = h("a", { href: url, download: filename });
   document.body.append(a); a.click(); a.remove();
@@ -519,6 +533,13 @@ function filteredRoster(mode) {   // mode: delete | payment | results
 }
 
 /* ───────── 참가자 관리 ───────── */
+function templateLink(href, name, label) {
+  return h("a", { class: "btn-line", href, download: name, onclick: async e => {
+    if (!NATIVE) return;
+    e.preventDefault();
+    try { await download(await (await fetch(href)).blob(), name); } catch { alert("양식을 내려받지 못했습니다."); }
+  } }, label);
+}
 function participantsView() {
   const st = { file: null, rows: [], hash: "", selected: new Set(), busy: false, msg: "" };
   const roster = filteredRoster("delete");
@@ -527,8 +548,8 @@ function participantsView() {
   const body = h("div");
   const el = h("div", { class: "page" }, h("h1", {}, "참가자 관리"),
     h("section", { class: "card" }, h("h2", {}, "엑셀 양식 다운로드"), h("div", { class: "row" },
-      h("a", { class: "btn-line", href: "templates/academy.xlsx", download: "AMC ONE 학원 접수 양식.xlsx" }, "학원 접수 양식 다운로드"),
-      h("a", { class: "btn-line", href: "templates/individual.xlsx", download: "AMC ONE 개인 접수 양식.xlsx" }, "개인 접수 양식 다운로드"))),
+      templateLink("templates/academy.xlsx", "AMC ONE 학원 접수 양식.xlsx", "학원 접수 양식 다운로드"),
+      templateLink("templates/individual.xlsx", "AMC ONE 개인 접수 양식.xlsx", "개인 접수 양식 다운로드"))),
     body);
   const fileInput = h("input", { type: "file", accept: ".xlsx", style: "display:block;margin:12px 0", onchange: e => {
     st.file = e.target.files?.[0] ?? null; st.rows = []; st.msg = ""; drawUpload();
@@ -782,10 +803,11 @@ function ticketsView() {
       h("div", { class: "no-print" },
         h("div", { class: "row", style: "margin:4px 0 14px" },
           h("button", { class: "btn", disabled: !pending || st.busy, onclick: () => issue(c) }, st.busy ? "발급 중…" : `미발급 ${pending}명 수험표 발급`),
-          h("button", { class: "btn2", disabled: !ready.length || st.busy, onclick: () => window.print() }, `발급된 ${ready.length}명 인쇄`),
+          NATIVE ? "" : h("button", { class: "btn2", disabled: !ready.length || st.busy, onclick: () => window.print() }, `발급된 ${ready.length}명 인쇄`),
           ready.length ? h("button", { class: "btn2", disabled: !!st.progress, onclick: () => saveImages(Array.from(body.querySelectorAll(".exam-card")), c.name + "_" + c.date) },
             st.progress ? "" : "전체 수험표 이미지 다운로드 (ZIP)", progressEl) : "",
           h("span", { role: "status", class: "red" }, st.msg)),
+        NATIVE && ready.length ? h("p", { class: "small muted" }, "인쇄는 컴퓨터에서 해 주세요. 앱에서는 수험표를 이미지로 저장해 카카오톡 등으로 바로 보낼 수 있습니다.") : "",
         unsupported.length ? h("p", {}, "학교·학년 확인 필요 · " + unsupported.map(s => `${s.name} (${s.school} ${s.grade})`).join(", ")) : "",
         !students.length ? h("p", { class: "muted" }, "등록된 참가자가 없습니다.") : ""),
       ...sheets);
