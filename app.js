@@ -1153,7 +1153,20 @@ function settingsView() {
   const demoMsg = h("p", { class: "msg", role: "status" });
   const demoBtn = h("button", { class: "btn" }, "체험용 대회 만들기");
   demoBtn.onclick = async () => {
-    if (S.comps.some(c => c.demo)) return demoMsg.textContent = "체험용 대회가 이미 있습니다. 대회 선택에서 「[체험용]」 대회를 고르면 됩니다.";
+    const have = S.comps.find(c => c.demo);
+    if (have) {
+      // 체험용 대회는 있는데 학생이 한 명도 없으면 가짜 학생 12명만 채움
+      demoBtn.disabled = true; demoMsg.textContent = "확인 중…";
+      try {
+        const cur = await getDocs(partsCol(have.id));
+        if (cur.size) demoMsg.textContent = `체험용 대회가 이미 있습니다(학생 ${cur.size}명). 대회 선택에서 체험용 대회를 고르면 됩니다.`;
+        else {
+          await commitInChunks(demoParticipants().map(p => b => b.set(doc(partsCol(have.id)), p)));
+          demoMsg.textContent = "비어 있던 체험용 대회에 가짜 학생 12명을 넣었습니다.";
+        }
+      } catch (e) { console.error(e); demoMsg.textContent = "넣지 못했습니다. 보안 규칙이 최신인지 확인해 주세요."; }
+      demoBtn.disabled = false; return;
+    }
     demoBtn.disabled = true; demoMsg.textContent = "만드는 중…";
     try {
       const ref = await addDoc(collection(db, "competitions"), { name: "[체험용] AMC 체험 대회", date: "2027-11-14", venue: "체험중학교", demo: true, createdAt: serverTimestamp() });
