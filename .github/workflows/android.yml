@@ -41,7 +41,7 @@ jobs:
         run: |
           chmod +x gradlew
           set -o pipefail
-          ./gradlew bundleRelease --no-daemon --stacktrace 2>&1 | tee ../../build.log
+          ./gradlew bundleRelease assembleDebug --no-daemon --stacktrace 2>&1 | tee ../../build.log
 
       - name: 결과를 android-build 브랜치에 올리기
         if: always()
@@ -49,6 +49,7 @@ jobs:
           mkdir out
           cp build.log out/ 2>/dev/null || echo "로그 없음" > out/build.log
           cp app/android/app/build/outputs/bundle/release/app-release.aab "out/AMC-${{ github.run_number }}-unsigned.aab" 2>/dev/null || true
+          cp app/android/app/build/outputs/apk/debug/app-debug.apk "out/AMC-${{ github.run_number }}-test.apk" 2>/dev/null || true
           echo "run=${{ github.run_number }} status=${{ job.status }} sha=${{ github.sha }}" > out/result.txt
           cd out
           git init -q -b android-build
