@@ -181,3 +181,10 @@ table.tbl{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px;
   .exam-sheet{page:exam;margin:0;width:100%;max-width:194mm;grid-template-columns:repeat(2,minmax(0,1fr));break-inside:avoid;print-color-adjust:exact;-webkit-print-color-adjust:exact}
   .exam-sheet+.exam-sheet{break-before:page}
 }
+
+/* 회의 자료 미리보기 */
+.pdfv{position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.92);display:flex;flex-direction:column}
+.pdfv-top{display:flex;align-items:center;gap:8px;padding:calc(10px + env(safe-area-inset-top)) 14px 10px;background:#142e4d;color:#fff}
+.pdfv-top b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.pdfv-body{flex:1;overflow:auto;-webkit-overflow-scrolling:touch;padding:8px 8px calc(16px + env(safe-area-inset-bottom));display:flex;flex-direction:column;align-items:center;gap:8px}
+.pdfv-page{background:#fff;box-shadow:0 2px 8px rgba(0,0,0,.4);max-width:100%;height:auto}

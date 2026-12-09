@@ -29,6 +29,15 @@ service cloud.firestore {
       allow update: if false;
     }
 
+    // 회의 자료 (관리자만) — PDF를 조각으로 나눠 저장
+    match /meetingDocs/{mid} {
+      allow read, write: if isAdmin();
+      match /chunks/{n} {
+        allow read, delete: if isAdmin();
+        allow create, update: if isAdmin() && request.resource.data.d is string && request.resource.data.d.size() <= 1000000;
+      }
+    }
+
     // 대회
     match /competitions/{cid} {
       allow read: if isAdmin() || isViewer() || (isDemo() && resource.data.demo == true);

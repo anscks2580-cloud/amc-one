@@ -272,8 +272,10 @@ function selectComp(id) {
 const MENUS = [
   ["", "대시보드"], ["competitions", "대회 관리"], ["participants", "참가자 관리"], ["payments", "재료비 관리"],
   ["rooms", "고사실 배정"], ["tickets", "수험표 발급"], ["attendance", "QR 입실 관리"], ["scores", "성적·시상 관리"],
-  ["reports", "통계 및 결산"], ["settings", "환경 설정"], ["view", "운영위원 조회"],
+  ["reports", "통계 및 결산"], ["meetings", "회의 자료"], ["settings", "환경 설정"], ["view", "운영위원 조회"],
 ];
+// 관리자 계정에만 보이는 메뉴 (체험·조회 계정에는 안 보임)
+const ADMIN_ONLY = new Set(["meetings"]);
 const route = () => location.hash.replace(/^#\/?/, "").split("?")[0];
 let current = null;      // { route, update }
 function refresh() { if (current?.update) current.update(); }
@@ -287,9 +289,10 @@ function render() {
   if (!S.user || !S.role) return mount(loginView());
   if (!isManager() && r !== "view") { location.hash = "#/view"; return; }
   if (r === "login") { location.hash = isManager() ? "#/" : "#/view"; return; }
+  if (ADMIN_ONLY.has(r) && S.role !== "admin") { location.hash = "#/"; return; }
   const views = { "": dashboardView, competitions: competitionsView, participants: participantsView, payments: paymentsView,
     rooms: roomsView, tickets: ticketsView, attendance: attendanceView, scores: scoresView, reports: reportsView,
-    settings: settingsView, view: viewerView };
+    meetings: meetingsView, settings: settingsView, view: viewerView };
   const view = views[r] ?? dashboardView;
   if (r === "view") return mount(view());
   mount(layout(r, view));
@@ -310,7 +313,7 @@ function layout(r, view) {
       h("div", { class: "brand-name" }, h("b", {}, "AMC ONE"), h("small", {}, "Anyang Math Competition"), h("small", {}, "경시대회 통합 관리 시스템")),
       h("span", { class: "cur" }, curLabel),
       h("button", { class: "burger", type: "button", "aria-label": "메뉴", onclick: () => side.classList.toggle("open") }, "☰")),
-    h("nav", { class: "menu", "aria-label": "관리 메뉴" }, MENUS.map(([k, label]) =>
+    h("nav", { class: "menu", "aria-label": "관리 메뉴" }, MENUS.filter(([k]) => !ADMIN_ONLY.has(k) || S.role === "admin").map(([k, label]) =>
       h("a", { href: "#/" + k, class: k === r ? "on" : "", onclick: () => side.classList.remove("open") }, label))),
     h("button", { class: "out", onclick: () => signOut(auth) }, "로그아웃"));
   const el = h("div", { class: "shell" }, side, h("div", { class: "main" }, top, inner.el));
@@ -1084,6 +1087,141 @@ function demoParticipants() {
       paid: i % 4 !== 0, room: null, number: null, token: null, entered: null, method: null, score: null, award: "",
     };
   });
+}
+/* ───────── 회의 자료 (관리자 전용) ─────────
+   PDF를 올려 저장해 두고, 앱·웹에서 바로 미리보기 · 내려받기
+   파일은 Firestore meetingDocs/{id} (정보) + meetingDocs/{id}/chunks/{번호} (조각, 약 700KB씩)에 저장 */
+const MEET_MAX = 20 * 1024 * 1024;        // 한 파일 최대 20MB
+const MEET_CHUNK = 900000;                // 조각 하나 (글자 수, 약 675KB)
+const meetCol = () => collection(db, "meetingDocs");
+const fmtSize = n => n >= 1048576 ? (n / 1048576).toFixed(1) + "MB" : Math.max(1, Math.round(n / 1024)) + "KB";
+const fmtWhen = t => { try { const d = t?.toDate ? t.toDate() : null; return d ? new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(d) : ""; } catch { return ""; } };
+const blobToB64 = blob => new Promise((ok, fail) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1] || ""); r.onerror = fail; r.readAsDataURL(blob); });
+async function meetLoadBlob(m, onProgress) {
+  const snap = await getDocs(collection(db, "meetingDocs", m.id, "chunks"));
+  const parts = new Array(m.chunks);
+  snap.forEach(d => { parts[+d.id] = d.data().d; });
+  if (parts.some(x => typeof x !== "string")) throw new Error("파일 조각이 빠져 있습니다.");
+  onProgress?.(1);
+  const bin = atob(parts.join(""));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: "application/pdf" });
+}
+let pdfjsLib = null;
+async function loadPdfJs() {
+  if (pdfjsLib) return pdfjsLib;
+  const srcs = [["https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/pdf.min.mjs", "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/pdf.worker.min.mjs"],
+    ["https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs", "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs"]];
+  let last;
+  for (const [lib, worker] of srcs) {
+    try { const m = await import(lib); m.GlobalWorkerOptions.workerSrc = worker; pdfjsLib = m; return m; } catch (e) { last = e; }
+  }
+  throw last;
+}
+// 미리보기 창 — 휴대폰(안드로이드 포함)에서도 보이도록 페이지를 그림으로 그림
+async function meetPreview(m) {
+  const body = h("div", { class: "pdfv-body" }, h("p", { class: "muted", style: "color:#cbd5e1;text-align:center;padding:40px" }, "불러오는 중…"));
+  let closed = false;
+  const close = () => { closed = true; ov.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = e => { if (e.key === "Escape") close(); };
+  const dl = h("button", { class: "btn-sm", type: "button" }, "내려받기");
+  const ov = h("div", { class: "pdfv", role: "dialog", "aria-label": m.title },
+    h("div", { class: "pdfv-top" }, h("b", {}, m.title), h("span", { style: "flex:1" }), dl,
+      h("button", { class: "btn-sm", type: "button", onclick: close }, "닫기")), body);
+  document.body.append(ov); document.addEventListener("keydown", onKey);
+  try {
+    const blob = await meetLoadBlob(m);
+    dl.onclick = () => download(blob, m.fileName || (m.title + ".pdf"));
+    const lib = await loadPdfJs();
+    const pdf = await lib.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise;
+    if (closed) return;
+    body.replaceChildren();
+    const width = Math.min(body.clientWidth - 16, 1000);
+    for (let n = 1; n <= pdf.numPages && !closed; n++) {
+      const page = await pdf.getPage(n);
+      const base = page.getViewport({ scale: 1 });
+      const scale = width / base.width, ratio = window.devicePixelRatio || 1;
+      const vp = page.getViewport({ scale: scale * ratio });
+      const cv = h("canvas", { class: "pdfv-page" });
+      cv.width = vp.width; cv.height = vp.height; cv.style.width = Math.floor(vp.width / ratio) + "px";
+      body.append(cv);
+      await page.render({ canvasContext: cv.getContext("2d"), viewport: vp }).promise;
+    }
+  } catch (e) {
+    console.error(e);
+    if (!closed) body.replaceChildren(h("p", { style: "color:#fecaca;text-align:center;padding:40px" }, "미리보기를 열지 못했습니다. 「내려받기」로 열어 보세요."));
+  }
+}
+function meetingsView() {
+  const list = h("div", {});
+  const msg = h("p", { class: "msg", role: "status" });
+  const title = h("input", { class: "inp", type: "text", placeholder: "예: 12월 운영위원 회의", maxlength: 80 });
+  const file = h("input", { class: "inp", type: "file", accept: "application/pdf,.pdf" });
+  const btn = h("button", { class: "btn", type: "submit" }, "올리기");
+  const form = h("form", { class: "card", onsubmit: async e => {
+    e.preventDefault(); msg.textContent = "";
+    const f = file.files?.[0];
+    if (!f) return msg.textContent = "PDF 파일을 골라 주세요.";
+    if (!/\.pdf$/i.test(f.name) && f.type !== "application/pdf") return msg.textContent = "PDF 파일만 올릴 수 있습니다.";
+    if (f.size > MEET_MAX) return msg.textContent = `파일이 너무 큽니다 (${fmtSize(f.size)}). 20MB 이하로 올려 주세요.`;
+    const t = (title.value.trim() || f.name.replace(/\.pdf$/i, "")).slice(0, 80);
+    btn.disabled = true;
+    let ref = null;
+    try {
+      const b64 = await blobToB64(f);
+      const parts = [];
+      for (let i = 0; i < b64.length; i += MEET_CHUNK) parts.push(b64.slice(i, i + MEET_CHUNK));
+      ref = doc(meetCol());
+      for (let i = 0; i < parts.length; i++) {
+        msg.textContent = `올리는 중… ${Math.round(i / parts.length * 100)}%`;
+        await setDoc(doc(db, "meetingDocs", ref.id, "chunks", String(i)), { d: parts[i] });
+      }
+      await setDoc(ref, { title: t, fileName: f.name, size: f.size, chunks: parts.length, createdAt: serverTimestamp(), by: S.user?.email?.replace(USER_DOMAIN, "") || "" });
+      msg.textContent = "저장했습니다.";
+      title.value = ""; file.value = "";
+      load();
+    } catch (err) {
+      console.error(err); msg.textContent = "올리지 못했습니다. 보안 규칙이 최신인지 확인해 주세요.";
+      if (ref) { try { for (const d of (await getDocs(collection(db, "meetingDocs", ref.id, "chunks"))).docs) await deleteDoc(d.ref); } catch {} }
+    }
+    btn.disabled = false;
+  } }, h("h2", {}, "회의 자료 올리기"),
+    h("div", { class: "grid2" }, h("label", {}, "제목", title), h("label", {}, "PDF 파일 (20MB 이하)", file)),
+    h("div", { style: "margin-top:12px" }, btn), msg);
+  async function load() {
+    list.replaceChildren(h("p", { class: "muted" }, "불러오는 중…"));
+    try {
+      const snap = await getDocs(meetCol());
+      const rows = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(m => m.chunks)
+        .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+      if (!rows.length) return list.replaceChildren(h("p", { class: "muted", style: "text-align:center;padding:30px" }, "올린 회의 자료가 없습니다."));
+      list.replaceChildren(h("ul", { style: "list-style:none;padding:0;margin:0" }, rows.map(m =>
+        h("li", { class: "row", style: "justify-content:space-between;border-bottom:1px solid #e2e8f0;padding:12px 0;gap:8px;flex-wrap:wrap" },
+          h("div", { style: "min-width:0;flex:1 1 220px" }, h("strong", { style: "word-break:keep-all" }, "📄 " + m.title),
+            h("div", { class: "small muted" }, [fmtWhen(m.createdAt), fmtSize(m.size || 0), m.by].filter(Boolean).join(" · "))),
+          h("div", { class: "row", style: "gap:6px" },
+            h("button", { class: "btn-line", type: "button", onclick: () => meetPreview(m) }, "미리보기"),
+            h("button", { class: "btn-line", type: "button", onclick: async e => {
+              const b = e.target; b.disabled = true; const old = b.textContent; b.textContent = "준비 중…";
+              try { await download(await meetLoadBlob(m), m.fileName || (m.title + ".pdf")); } catch (err) { console.error(err); alert("내려받지 못했습니다."); }
+              b.disabled = false; b.textContent = old;
+            } }, "내려받기"),
+            h("button", { class: "btn-sm", type: "button", style: "color:#b91c1c", onclick: async e => {
+              if (!confirm(`「${m.title}」 회의 자료를 지울까요? 지우면 되돌릴 수 없습니다.`)) return;
+              e.target.disabled = true;
+              try {
+                for (const d of (await getDocs(collection(db, "meetingDocs", m.id, "chunks"))).docs) await deleteDoc(d.ref);
+                await deleteDoc(doc(db, "meetingDocs", m.id)); load();
+              } catch (err) { console.error(err); alert("지우지 못했습니다."); e.target.disabled = false; }
+            } }, "삭제"))))));
+    } catch (e) { console.error(e); list.replaceChildren(h("p", { class: "msg" }, "목록을 불러오지 못했습니다. 보안 규칙이 최신인지 확인해 주세요.")); }
+  }
+  load();
+  const el = h("div", { class: "page" }, h("h1", {}, "회의 자료"),
+    h("p", { class: "muted small", style: "margin:-8px 0 16px" }, "관리자 계정에만 보입니다. PDF를 올려 두면 앱·웹 어디서든 미리보기와 내려받기를 할 수 있습니다."),
+    form, h("section", { class: "card" }, h("h2", {}, "올린 자료"), list));
+  return { el, noCompBar: true };
 }
 function settingsView() {
   const page = h("div", { class: "page" }, h("h1", {}, "환경 설정"));
