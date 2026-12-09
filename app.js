@@ -344,13 +344,15 @@ function mount(v) {
 function layout(r, view) {
   const inner = view();
   const compBox = h("div", { class: "row" });
-  const top = h("header", { class: "top" }, compBox, h("div", { class: "who" }, S.role === "demo" ? "체험 계정" : S.me?.title ? `${S.me.username} ${S.me.title}` : "관리자"));
+  const whoText = S.role === "demo" ? "체험 계정" : S.me?.title ? `${S.me.username} ${S.me.title}` : "관리자";
+  const top = h("header", { class: "top" }, compBox, h("div", { class: "who" }, whoText));
   const side = h("aside", { class: "side" });
   const curLabel = (MENUS.find(([k]) => k === r) ?? MENUS[0])[1];
   side.append(
     h("div", { class: "brand" },
       h("div", { class: "brand-name" }, h("b", {}, "AMC ONE"), h("small", {}, "Anyang Math Competition"), h("small", {}, "경시대회 통합 관리 시스템")),
       h("span", { class: "cur" }, curLabel),
+      h("span", { class: "me" }, S.me?.title ? [h("b", {}, S.me.username), h("small", {}, S.me.title)] : whoText),
       h("button", { class: "burger", type: "button", "aria-label": "메뉴", onclick: () => side.classList.toggle("open") }, "☰")),
     h("nav", { class: "menu", "aria-label": "관리 메뉴" }, MENUS.filter(([k]) => (!ADMIN_ONLY.has(k) || S.role === "admin") && !(NO_DEMO.has(k) && S.role === "demo")).map(([k, label]) =>
       h("a", { href: "#/" + k, class: k === r ? "on" : "", onclick: () => side.classList.remove("open") }, label))),
