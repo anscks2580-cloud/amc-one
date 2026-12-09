@@ -60,6 +60,42 @@ function labelTables(root) {
 const DEFAULT_VENUE = "신성중학교";
 const USER_DOMAIN = "@amc-one.local";
 
+/* 아이디: 영문 아이디는 그대로, 한글 이름 아이디(AMC 위원)는 이름으로 만든 고정 이메일 */
+const normName = s => String(s || "").normalize("NFC").replace(/\s+/g, "");
+const isHangulId = id => /[^\x00-\x7f]/.test(id);
+async function hexHash(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, "0")).join("");
+}
+const staffKey = async name => "s" + (await hexHash("AMC-STAFF|" + normName(name))).slice(0, 24);
+async function loginEmail(id) {
+  id = String(id || "").trim();
+  return isHangulId(id) ? (await staffKey(id)) + USER_DOMAIN : id.toLowerCase() + USER_DOMAIN;
+}
+/* 짧은 비밀번호(6자 미만, 예: 1234)는 파이어베이스 최소 길이에 맞춰 앞뒤를 덧붙여 씀 (성적·시상 조회 화면과 같은 규칙) */
+const authPw = pw => (pw = String(pw || "")).length < 6 ? "amc!" + pw + "#one" : pw;
+
+/* 성적·시상 조회 (안양시학원연합회 AMC 화면, 같은 주소 아래) */
+const RESULTS_URL = "../AMC/academy.html?app=1";
+const RESULTS_API_KEY = "AIzaSyAfTpiKmQ206792HnbJzaO_S-xhUBrQkFA";
+const STAFF_RESULTS_DOMAIN = "@amc-admin.fanmath.co.kr";
+let resultsCred = null;   // 이번 로그인 때 입력한 아이디·비밀번호 (메모리에만, 성적 화면 자동 로그인용)
+// 로그아웃할 때 성적·시상 화면의 로그인도 같이 지움 (같은 기기를 다른 사람이 쓸 때 대비)
+function clearResultsSession() {
+  try {
+    const req = indexedDB.open("firebaseLocalStorageDb");
+    req.onsuccess = () => {
+      const idb = req.result;
+      try {
+        if (idb.objectStoreNames.contains("firebaseLocalStorage"))
+          idb.transaction("firebaseLocalStorage", "readwrite").objectStore("firebaseLocalStorage").delete(`firebase:authUser:${RESULTS_API_KEY}:[DEFAULT]`);
+      } catch {}
+      idb.close();
+    };
+  } catch {}
+}
+function logout() { resultsCred = null; clearResultsSession(); return signOut(auth); }
+
 // 안드로이드·아이폰 앱 안에서 열렸는지 (앱에서는 파일을 '공유' 창으로 저장)
 const NATIVE = !!window.Capacitor?.isNativePlatform?.();
 async function download(blob, filename) {
@@ -228,7 +264,7 @@ let fb, auth, db;
 if (configured) { fb = initializeApp(firebaseConfig); auth = getAuth(fb); db = getFirestore(fb); }
 
 const S = {
-  user: null, role: null, authReady: false,
+  user: null, role: null, me: null, authReady: false,
   comps: [], compsReady: false, compId: localStorage.getItem("amc.comp") || "",
   parts: [], partsReady: false,
 };
@@ -272,10 +308,12 @@ function selectComp(id) {
 const MENUS = [
   ["", "대시보드"], ["competitions", "대회 관리"], ["participants", "참가자 관리"], ["payments", "재료비 관리"],
   ["rooms", "고사실 배정"], ["tickets", "수험표 발급"], ["attendance", "QR 입실 관리"], ["scores", "성적·시상 관리"],
-  ["reports", "통계 및 결산"], ["meetings", "회의 자료"], ["settings", "환경 설정"], ["view", "운영위원 조회"],
+  ["awards", "성적·시상 조회"], ["reports", "통계 및 결산"], ["meetings", "회의 자료"], ["settings", "환경 설정"], ["view", "운영위원 조회"],
 ];
 // 관리자 계정에만 보이는 메뉴 (체험·조회 계정에는 안 보임)
 const ADMIN_ONLY = new Set(["meetings"]);
+// 체험(심사용) 계정에는 안 보이는 메뉴 — 실제 학생 성적이 있음
+const NO_DEMO = new Set(["awards"]);
 const route = () => location.hash.replace(/^#\/?/, "").split("?")[0];
 let current = null;      // { route, update }
 function refresh() { if (current?.update) current.update(); }
@@ -287,14 +325,15 @@ function render() {
   if (!S.authReady) { $app.replaceChildren(h("p", { class: "loading" }, "불러오는 중…")); return; }
   let r = route();
   if (!S.user || !S.role) return mount(loginView());
-  if (!isManager() && r !== "view") { location.hash = "#/view"; return; }
+  if (!isManager() && r !== "view" && r !== "awards") { location.hash = "#/view"; return; }
   if (r === "login") { location.hash = isManager() ? "#/" : "#/view"; return; }
   if (ADMIN_ONLY.has(r) && S.role !== "admin") { location.hash = "#/"; return; }
+  if (NO_DEMO.has(r) && S.role === "demo") { location.hash = "#/"; return; }
   const views = { "": dashboardView, competitions: competitionsView, participants: participantsView, payments: paymentsView,
     rooms: roomsView, tickets: ticketsView, attendance: attendanceView, scores: scoresView, reports: reportsView,
-    meetings: meetingsView, settings: settingsView, view: viewerView };
+    meetings: meetingsView, settings: settingsView, view: viewerView, awards: awardsView };
   const view = views[r] ?? dashboardView;
-  if (r === "view") return mount(view());
+  if (r === "view" || (r === "awards" && !isManager())) return mount(view());
   mount(layout(r, view));
 }
 function mount(v) {
@@ -305,7 +344,7 @@ function mount(v) {
 function layout(r, view) {
   const inner = view();
   const compBox = h("div", { class: "row" });
-  const top = h("header", { class: "top" }, compBox, h("div", { class: "who" }, S.role === "demo" ? "체험 계정" : "관리자"));
+  const top = h("header", { class: "top" }, compBox, h("div", { class: "who" }, S.role === "demo" ? "체험 계정" : S.me?.title ? `${S.me.username} ${S.me.title}` : "관리자"));
   const side = h("aside", { class: "side" });
   const curLabel = (MENUS.find(([k]) => k === r) ?? MENUS[0])[1];
   side.append(
@@ -313,9 +352,9 @@ function layout(r, view) {
       h("div", { class: "brand-name" }, h("b", {}, "AMC ONE"), h("small", {}, "Anyang Math Competition"), h("small", {}, "경시대회 통합 관리 시스템")),
       h("span", { class: "cur" }, curLabel),
       h("button", { class: "burger", type: "button", "aria-label": "메뉴", onclick: () => side.classList.toggle("open") }, "☰")),
-    h("nav", { class: "menu", "aria-label": "관리 메뉴" }, MENUS.filter(([k]) => !ADMIN_ONLY.has(k) || S.role === "admin").map(([k, label]) =>
+    h("nav", { class: "menu", "aria-label": "관리 메뉴" }, MENUS.filter(([k]) => (!ADMIN_ONLY.has(k) || S.role === "admin") && !(NO_DEMO.has(k) && S.role === "demo")).map(([k, label]) =>
       h("a", { href: "#/" + k, class: k === r ? "on" : "", onclick: () => side.classList.remove("open") }, label))),
-    h("button", { class: "out", onclick: () => signOut(auth) }, "로그아웃"));
+    h("button", { class: "out", onclick: logout }, "로그아웃"));
   const el = h("div", { class: "shell" }, side, h("div", { class: "main" }, top, inner.el));
   const update = () => {
     const c = comp();
@@ -360,12 +399,17 @@ function loginView() {
     const btn = h("button", { class: "btn" }, "로그인");
     box.replaceChildren(h("h1", {}, "AMC ONE 로그인"), h("form", { onsubmit: async e => {
       e.preventDefault(); btn.disabled = true; msg.textContent = "";
-      try { await signInWithEmailAndPassword(auth, id.value.trim().toLowerCase() + USER_DOMAIN, pw.value); }
+      try {
+        const cred = { id: id.value.trim(), pw: pw.value };
+        await signInWithEmailAndPassword(auth, await loginEmail(cred.id), authPw(cred.pw));
+        resultsCred = isHangulId(cred.id) ? cred : null;
+      }
       catch (err) {
         msg.textContent = err.code === "auth/too-many-requests" ? "로그인 실패가 반복되었습니다. 잠시 후 다시 시도해 주세요." : "로그인 정보를 확인해 주세요.";
         btn.disabled = false;
       }
-    } }, h("label", {}, "아이디", id), h("label", {}, "비밀번호", pw), btn, msg));
+    } }, h("label", {}, "아이디", id), h("label", {}, "비밀번호", pw), btn, msg),
+      h("a", { class: "btn-line", href: RESULTS_URL.replace("?app=1", ""), style: "display:block;text-align:center;margin-top:18px" }, "학원 원장님 성적·시상 조회 →"));
   }
   function showFirstAdmin() {
     const msg = h("p", { class: "msg red", role: "alert" });
@@ -1071,7 +1115,7 @@ function reportsView() {
 }
 
 /* ───────── 환경 설정 ───────── */
-const ROLE_LABEL = { viewer: "조회 전용", demo: "체험(심사용)" };
+const ROLE_LABEL = { admin: "관리자", viewer: "조회 전용", demo: "체험(심사용)" };
 const DEMO_LAST = ["김", "이", "박", "최", "정", "강", "조", "윤", "장", "임", "한", "오"];
 const DEMO_FIRST = ["하늘", "바다", "가람", "나래", "다온", "라온", "보람", "새봄", "솔빛", "아름", "예솔", "한결"];
 function demoParticipants() {
@@ -1240,7 +1284,7 @@ function settingsView() {
     pwBtn.disabled = true;
     try {
       const user = auth.currentUser;
-      await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, cur.value));
+      await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, authPw(cur.value)));
       await updatePassword(user, nw.value);
       cur.value = nw.value = nw2.value = "";
       pwMsg.textContent = "비밀번호를 바꿨습니다. 다음 로그인부터 새 비밀번호를 쓰세요.";
@@ -1268,11 +1312,13 @@ function settingsView() {
   const btn = h("button", { class: "btn" }, "계정 추가");
   async function loadAccounts() {
     try {
-      const snap = await getDocs(query(collection(db, "users"), where("role", "in", ["viewer", "demo"])));
-      const list = snap.docs.map(d => ({ uid: d.id, ...d.data() })).sort((a, b) => a.username.localeCompare(b.username));
+      const snap = await getDocs(query(collection(db, "users"), where("role", "in", ["admin", "viewer", "demo"])));
+      const order = { admin: 0, viewer: 1, demo: 2 };
+      const list = snap.docs.map(d => ({ uid: d.id, ...d.data() }))
+        .sort((a, b) => (order[a.role] ?? 9) - (order[b.role] ?? 9) || (a.order ?? 99) - (b.order ?? 99) || a.username.localeCompare(b.username, "ko"));
       listBox.replaceChildren(...list.map(v => h("li", { class: "row", style: "justify-content:space-between;border-bottom:1px solid #e2e8f0;padding:8px 0" },
-        h("span", {}, v.username, " ", h("span", { class: "small muted" }, "· " + (ROLE_LABEL[v.role] ?? v.role))),
-        h("button", { class: "btn-sm red", onclick: async () => {
+        h("span", {}, v.username, v.title ? " " + v.title : "", " ", h("span", { class: "small muted" }, "· " + (ROLE_LABEL[v.role] ?? v.role))),
+        v.role === "admin" ? "" : h("button", { class: "btn-sm red", onclick: async () => {
           if (!confirm(v.username + " 계정의 접속 권한을 해제할까요?")) return;
           try { await deleteDoc(doc(db, "users", v.uid)); loadAccounts(); } catch { alert("해제하지 못했습니다."); }
         } }, "권한 해제"))));
@@ -1364,7 +1410,8 @@ function viewerView() {
     h("header", { class: "row", style: "justify-content:space-between;margin-bottom:18px" },
       h("h1", { style: "font-size:24px" }, "AMC ONE 운영위원 조회"),
       h("div", { class: "row" }, isManager() ? h("a", { href: "#/" }, "관리자 화면") : "",
-        h("button", { class: "btn-sm", onclick: () => signOut(auth) }, "로그아웃"))), box);
+        h("a", { href: "#/awards" }, "성적·시상 조회"),
+        h("button", { class: "btn-sm", onclick: logout }, "로그아웃"))), box);
   const list = h("div");
   const nav = h("nav", { class: "chips", style: "margin-bottom:14px" });
   const info = h("p");
@@ -1395,6 +1442,38 @@ function viewerView() {
   return { el, update };
 }
 
+/* ───────── 성적·시상 조회 ─────────
+   안양시학원연합회 AMC 성적·시상 화면을 앱 안에 그대로 띄움 (같은 주소 아래라 로그인을 이어 줄 수 있음)
+   AMC 위원 계정(아이디 = 이름)은 앱에 로그인할 때 입력한 아이디·비밀번호로 자동 로그인 */
+function awardsView() {
+  const frame = h("iframe", { class: "awards-frame", src: RESULTS_URL, title: "성적·시상 조회" });
+  frame.addEventListener("load", () => {
+    const cred = resultsCred;
+    if (!cred) return;
+    try {
+      const fa = frame.contentWindow.firebase?.auth?.();
+      if (!fa) return;
+      const off = fa.onAuthStateChanged(async u => {
+        off();
+        if (u) return;
+        try {
+          const email = "s" + (await hexHash("AMC-STAFF|" + normName(cred.id))).slice(0, 24) + STAFF_RESULTS_DOMAIN;
+          await fa.signInWithEmailAndPassword(email, authPw(cred.pw));
+        } catch (e) { console.warn("성적 화면 자동 로그인 실패 — 화면에서 직접 로그인", e); }
+      });
+    } catch (e) { console.warn(e); }
+  });
+  const body = h("div", { class: "awards" },
+    h("div", { class: "row", style: "justify-content:space-between;margin-bottom:8px" },
+      h("h1", { style: "margin:0" }, "성적·시상 조회"),
+      h("div", { class: "row" },
+        !isManager() ? h("a", { href: "#/view" }, "운영위원 조회") : "",
+        h("button", { class: "btn-sm", type: "button", onclick: () => { frame.src = RESULTS_URL; } }, "새로고침"))),
+    frame);
+  if (!isManager()) return { el: h("main", { class: "viewer" }, body) };
+  return { el: body, noCompBar: true };
+}
+
 /* ───────── 시작 ───────── */
 window.addEventListener("hashchange", render);
 if (configured) {
@@ -1402,7 +1481,7 @@ if (configured) {
     if (S.settingUp) return;
     S.user = user; S.role = null;
     if (user) {
-      try { S.role = (await getDoc(doc(db, "users", user.uid))).data()?.role ?? null; } catch { S.role = null; }
+      try { S.me = (await getDoc(doc(db, "users", user.uid))).data() ?? null; S.role = S.me?.role ?? null; } catch { S.me = null; S.role = null; }
       if (!S.role) { await signOut(auth); alert("접속 권한이 없는 계정입니다. 관리자에게 문의해 주세요."); return; }
     }
     S.authReady = true;
