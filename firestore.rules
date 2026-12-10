@@ -9,6 +9,9 @@ service cloud.firestore {
     function isViewer() { return isUser() && role() == 'viewer'; }
     // 체험(심사용) 계정: 「체험용」 대회(demo == true) 안에서만 관리 기능 사용
     function isDemo() { return isUser() && role() == 'demo'; }
+    // 학원 원장님 계정: 자기 학원(academyKey) 학생만 읽기
+    function isAcademy() { return isUser() && role() == 'academy'; }
+    function myAcademyKey() { return get(me()).data.academyKey; }
     function compIsDemo(cid) { return get(/databases/$(database)/documents/competitions/$(cid)).data.demo == true; }
     function setupPath() { return /databases/$(database)/documents/meta/setup; }
 
@@ -19,7 +22,7 @@ service cloud.firestore {
         && getAfter(me()).data.role == 'admin';
     }
 
-    // 계정 역할 (admin / viewer / demo)
+    // 계정 역할 (admin / viewer / demo / academy) — academy 계정은 원장 계정 연결 프로그램이 만듦
     match /users/{uid} {
       allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
       allow create: if (isAdmin() && request.resource.data.role in ['viewer', 'demo'])
@@ -40,15 +43,21 @@ service cloud.firestore {
 
     // 대회
     match /competitions/{cid} {
-      allow read: if isAdmin() || isViewer() || (isDemo() && resource.data.demo == true);
+      allow read: if isAdmin() || isViewer() || (isDemo() && resource.data.demo == true) || isAcademy();
       allow create: if isAdmin() || (isDemo() && request.resource.data.demo == true);
       allow update: if isAdmin()
         || (isDemo() && resource.data.demo == true && request.resource.data.demo == true);
       allow delete: if isAdmin() || (isDemo() && resource.data.demo == true);
 
+      // 관리부 전용 자료 (지출 기록 등) — 원장님·조회 계정은 못 읽음
+      match /admin/{docId} {
+        allow read, write: if isAdmin() || (isDemo() && compIsDemo(cid));
+      }
+
       // 참가자
       match /participants/{pid} {
-        allow read: if isAdmin() || isViewer() || (isDemo() && compIsDemo(cid));
+        allow read: if isAdmin() || isViewer() || (isDemo() && compIsDemo(cid))
+          || (isAcademy() && resource.data.academyKey == myAcademyKey());
         allow write: if isAdmin() || (isDemo() && compIsDemo(cid));
       }
     }
