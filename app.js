@@ -362,7 +362,7 @@ function render() {
     meetings: meetingsView, settings: settingsView, view: viewerView, awards: awardsView, ledger: ledgerView, info: infoView };
   const view = views[r] ?? dashboardView;
   if (r === "view" || (r === "awards" && !isManager())) return mount(view());
-  if (r === "info" && !isManager()) { const v = view(); return mount({ ...v, el: h("main", { class: "viewer" }, h("p", {}, h("a", { href: "#/view" }, "‹ 운영위원 조회")), v.el) }); }
+  if (r === "info" && !isManager()) { const v = view(); return mount({ ...v, el: h("main", { class: "viewer" }, h("p", {}, backButton("back-inline")), v.el) }); }
   mount(layout(r, view));
 }
 function mount(v) {
@@ -380,16 +380,34 @@ function menuItems(r, academy, side) {
     h("p", { class: "grp grp-admin" }, "관리부 전용"), ...ADMIN_MENUS.filter(allowed).map(link),
   ];
 }
+/* 뒤로 가기 (아이폰은 뒤로 가기 단추가 없어서 화면 안에 둠)
+   앱 안에서 지나온 화면이 있으면 그 화면으로, 없으면 첫 화면으로 */
+const homeRoute = () => isAcademy() ? "info" : isManager() ? "" : "view";
+const navStack = [route()];
+window.addEventListener("hashchange", () => {
+  const r = route();
+  if (navStack.length > 1 && navStack[navStack.length - 2] === r) navStack.pop();
+  else if (navStack[navStack.length - 1] !== r) navStack.push(r);
+  window.scrollTo(0, 0);
+});
+function goBack() {
+  if (navStack.length > 1) history.back();
+  else location.hash = "#/" + homeRoute();
+}
+const backButton = (cls = "") => h("button", { class: "back " + cls, type: "button", "aria-label": "뒤로 가기", onclick: goBack }, "‹");
+
 function layout(r, view, opts = {}) {
   const inner = view();
   const academy = !!opts.academy;
   const compBox = h("div", { class: "row" });
   const whoText = academy ? `${S.me?.username ?? ""} 원장님` : S.role === "demo" ? "체험 계정" : S.me?.title ? `${S.me.username} ${S.me.title}` : "관리자";
-  const top = h("header", { class: "top" }, compBox, h("div", { class: "who" }, whoText));
+  const atHome = r === homeRoute();
+  const top = h("header", { class: "top" }, h("div", { class: "row" }, atHome ? "" : backButton("back-top"), compBox), h("div", { class: "who" }, whoText));
   const side = h("aside", { class: "side" });
   const curLabel = (MENUS.find(([k]) => k === r) ?? MENUS[0])[1];
   side.append(
     h("div", { class: "brand" },
+      atHome ? "" : backButton("back-brand"),
       h("div", { class: "brand-name" }, h("b", {}, "AMC ONE"), h("small", {}, "Anyang Math Competition"), h("small", {}, "경시대회 통합 관리 시스템")),
       h("span", { class: "cur" }, curLabel),
       h("span", { class: "me" }, academy ? [h("b", {}, S.me?.username ?? ""), h("small", {}, "원장님")]
@@ -1562,7 +1580,7 @@ function awardsView() {
   const f = resultsFrame();
   const body = h("div", { class: "awards" },
     h("div", { class: "row", style: "justify-content:space-between;margin-bottom:8px" },
-      h("h1", { style: "margin:0" }, "성적·시상 조회"),
+      h("div", { class: "row" }, !isManager() && !isAcademy() ? backButton("back-inline") : "", h("h1", { style: "margin:0" }, "성적·시상 조회")),
       h("div", { class: "row" },
         !isManager() && !isAcademy() ? h("a", { href: "#/view" }, "운영위원 조회") : "",
         h("button", { class: "btn-sm", type: "button", onclick: f.reload }, "새로고침"))),
@@ -1647,7 +1665,7 @@ function academyEntryView() {
   const st = { filter: "" };
   const banner = h("div", { class: "banner" }), chips = h("nav", { class: "chips", style: "margin-bottom:12px" }), tbl = h("div");
   function draw() {
-    const rows = [...S.parts].sort((a, b) => (a.room ?? "~").toString().localeCompare((b.room ?? "~").toString(), "ko", { numeric: true }) || a.name.localeCompare(b.name, "ko", { numeric: true }));
+    const rows = [...S.parts].sort((a, b) => (Number(a.room) || 9999) - (Number(b.room) || 9999) || a.name.localeCompare(b.name, "ko", { numeric: true }));
     const inN = rows.filter(r => r.entered).length;
     banner.replaceChildren(h("span", {}, `입실 ${inN}명`), h("span", {}, `미입실 ${rows.length - inN}명`), h("span", {}, `전체 ${rows.length}명`));
     chips.replaceChildren(...[["", "전체"], ["in", "입실"], ["out", "미입실"]].map(([k, t]) =>
