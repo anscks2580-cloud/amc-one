@@ -1,6 +1,7 @@
 import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, createUserWithEmailAndPassword,
-  updatePassword, reauthenticateWithCredential, EmailAuthProvider, initializeAuth, inMemoryPersistence }
+  updatePassword, reauthenticateWithCredential, EmailAuthProvider, initializeAuth, inMemoryPersistence,
+  setPersistence, browserLocalPersistence, browserSessionPersistence }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, getDoc, getDocs, writeBatch, runTransaction,
   query, where, setDoc, deleteDoc, serverTimestamp, deleteField, increment } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
@@ -106,6 +107,9 @@ function clearResultsSession() {
     };
   } catch {}
 }
+const AUTO_KEY = "amc.autologin";   // "1" 자동 로그인, "0" 아님 (없으면 예전 버전에서 로그인한 상태)
+// 자동 로그인을 고르지 않았으면 앱을 새로 열 때 성적·시상 화면 로그인도 지움
+if (localStorage.getItem(AUTO_KEY) !== "1") clearResultsSession();
 function logout() { resultsCred = null; clearResultsSession(); return signOut(auth); }
 
 
@@ -492,9 +496,13 @@ function loginView() {
     const id = h("input", { class: "inp", name: "username", autocomplete: "username", required: true });
     const pw = h("input", { class: "inp", type: "password", autocomplete: "current-password", required: true });
     const btn = h("button", { class: "btn" }, "로그인");
+    // 자동 로그인: 체크하면 앱을 다시 열어도 로그인 유지, 안 하면 앱을 닫으면 다시 로그인
+    const auto = h("input", { type: "checkbox", checked: localStorage.getItem(AUTO_KEY) === "1" });
     box.replaceChildren(h("h1", {}, "AMC ONE 로그인"), h("form", { onsubmit: async e => {
       e.preventDefault(); btn.disabled = true; msg.textContent = "";
       try {
+        localStorage.setItem(AUTO_KEY, auto.checked ? "1" : "0");
+        await setPersistence(auth, auto.checked ? browserLocalPersistence : browserSessionPersistence);
         const cred = { id: id.value.trim(), pw: pw.value };
         try {
           await signInWithEmailAndPassword(auth, await loginEmail(cred.id), authPw(cred.pw));
@@ -511,7 +519,8 @@ function loginView() {
         msg.textContent = err.code === "auth/too-many-requests" ? "로그인 실패가 반복되었습니다. 잠시 후 다시 시도해 주세요." : "로그인 정보를 확인해 주세요.";
         btn.disabled = false;
       }
-    } }, h("label", {}, "아이디", id), h("label", {}, "비밀번호", pw), btn, msg));
+    } }, h("label", {}, "아이디", id), h("label", {}, "비밀번호", pw),
+      h("label", { class: "auto-login" }, auto, h("span", {}, "자동 로그인")), btn, msg));
   }
   function showFirstAdmin() {
     const msg = h("p", { class: "msg red", role: "alert" });
@@ -525,6 +534,7 @@ function loginView() {
       btn.disabled = true;
       S.settingUp = true;
       try {
+        localStorage.setItem(AUTO_KEY, "0");
         const cred = await createUserWithEmailAndPassword(auth, "admin" + USER_DOMAIN, pw.value);
         const batch = writeBatch(db);
         batch.set(doc(db, "users", cred.user.uid), { username: "admin", role: "admin" });
@@ -1962,6 +1972,8 @@ window.addEventListener("hashchange", render);
 if (configured) {
   onAuthStateChanged(auth, async user => {
     if (S.settingUp) return;
+    // 자동 로그인 상자가 생기기 전에 저장된 로그인은 한 번 풀어서 다시 고르게 함
+    if (user && localStorage.getItem(AUTO_KEY) === null) { await signOut(auth); return; }
     S.user = user; S.role = null;
     if (user) {
       try { S.me = (await getDoc(doc(db, "users", user.uid))).data() ?? null; S.role = S.me?.role ?? null; } catch { S.me = null; S.role = null; }

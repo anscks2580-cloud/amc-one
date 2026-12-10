@@ -252,3 +252,6 @@ table.tbl{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px;
 .q-reply{background:#f1f5f9;border-radius:10px;padding:10px 14px}
 .q-reply.desk{background:#eff6ff;border-left:4px solid #2563eb}
 .q-reply p{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;line-height:1.6}
+/* 자동 로그인 */
+.auto-login{display:flex !important;flex-direction:row !important;align-items:center;gap:8px;margin:4px 0 14px;font-size:15px;cursor:pointer;user-select:none}
+.auto-login input{width:20px;height:20px;margin:0;accent-color:#2563eb}
