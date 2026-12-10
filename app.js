@@ -303,7 +303,7 @@ function watchComps() {
   }
   const compQuery = S.role === "demo" ? query(collection(db, "competitions"), where("demo", "==", true)) : collection(db, "competitions");
   unsubComps = onSnapshot(compQuery, snap => {
-    S.comps = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(c => !(isAcademy() && c.demo))
+    S.comps = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(c => !isAcademy() || (S.me?.compId ? c.id === S.me.compId : !c.demo))   // 원장님: 실제 대회만 (테스트 계정은 정해 둔 대회만)
       .sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt?.seconds ?? 0).localeCompare(String(a.createdAt?.seconds ?? 0)));
     S.compsReady = true;
     watchParts();
@@ -350,7 +350,7 @@ const STAFF_MENUS = [["attendance", "QR 입실 관리"], ["meetings", "회의 �
 // 학생·학부모 계정 메뉴
 const FAMILY_MENUS = [["ticket", "수험표 확인"], ["ask", "문의하기"], ["settings", "환경 설정"]];
 // 학원 원장님 계정 메뉴 (관리부 메뉴는 아예 없음)
-const ACADEMY_MENUS = [["info", "대회 안내"], ["students", "우리 학원 참가 학생"], ["mytickets", "수험표"], ["entry", "입실 현황"], ["awards", "성적·시상 조회"]];
+const ACADEMY_MENUS = [["awards", "시상 내역 조회"], ["mytickets", "수험표 조회"], ["students", "우리 학원 참가 학생"], ["entry", "입실 현황"], ["info", "대회 안내"]];
 const MENUS = [...COMMON_MENUS, ...ADMIN_MENUS, ...ACADEMY_MENUS, ...FAMILY_MENUS];
 const ACADEMY_ROUTES = new Set(COMMON_MENUS.map(([k]) => k));
 const isAcademy = () => S.role === "academy";
@@ -375,7 +375,7 @@ function render() {
   if (isAcademy()) {
     // 학원 원장님: 원장님 메뉴만 (그 밖의 주소는 대회 안내로)
     const av = { info: infoView, students: academyStudentsView, mytickets: ticketsView, entry: academyEntryView, awards: awardsView };
-    if (!av[r]) { location.hash = "#/info"; return; }
+    if (!av[r]) { location.hash = "#/awards"; return; }
     return mount(layout(r, av[r], { menus: ACADEMY_MENUS }));
   }
   if (isStaff()) {
@@ -419,7 +419,7 @@ function menuItems(r, menus, side) {
 }
 /* 뒤로 가기 (아이폰은 뒤로 가기 단추가 없어서 화면 안에 둠)
    앱 안에서 지나온 화면이 있으면 그 화면으로, 없으면 첫 화면으로 */
-const homeRoute = () => isAcademy() ? "info" : isStaff() ? "attendance" : isFamily() ? "ticket" : isManager() ? "" : "view";
+const homeRoute = () => isAcademy() ? "awards" : isStaff() ? "attendance" : isFamily() ? "ticket" : isManager() ? "" : "view";
 const navStack = [route()];
 window.addEventListener("hashchange", () => {
   const r = route();
@@ -1579,7 +1579,7 @@ async function academySignIn(cred) {
     const j = await res.json().catch(() => ({}));
     if (!j.result?.email) return { error: j.error?.message || "학원 계정을 앱에 연결하지 못했습니다. AMC 위원회에 문의해 주세요." };
     clearResultsSession();       // 앞사람 성적 화면 로그인이 남아 있지 않게
-    location.hash = "#/info";
+    location.hash = "#/awards";
     await signInWithEmailAndPassword(auth, j.result.email, j.result.password);
     return { ok: true };
   } catch (e) {
