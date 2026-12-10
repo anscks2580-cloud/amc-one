@@ -238,3 +238,17 @@ table.tbl{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px;
   .back-brand{display:inline-flex;width:40px;height:42px;margin-right:-4px;background:rgba(255,255,255,.12);color:#fff}
   .brand{gap:10px}
 }
+/* 문의하기 · 문의 답변 */
+.tag-wait{display:inline-block;background:#fef3c7;color:#92400e;border-radius:999px;padding:2px 10px;font-size:13px;font-weight:600}
+.q-input{width:100%;resize:vertical;font:inherit;line-height:1.5}
+.q-card{padding:0;overflow:hidden;margin-bottom:12px}
+.q-head{display:block;width:100%;text-align:left;background:none;border:0;padding:16px 18px;cursor:pointer;font:inherit;color:inherit}
+.q-card.on .q-head{background:#f8fafc;border-bottom:1px solid #e2e8f0}
+.q-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.q-body{margin:8px 0 0;white-space:pre-wrap;word-break:break-word;line-height:1.6}
+.q-card:not(.on) .q-body{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.q-open{padding:14px 18px 18px}
+.q-thread{display:flex;flex-direction:column;gap:10px;margin-bottom:12px}
+.q-reply{background:#f1f5f9;border-radius:10px;padding:10px 14px}
+.q-reply.desk{background:#eff6ff;border-left:4px solid #2563eb}
+.q-reply p{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;line-height:1.6}

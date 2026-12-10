@@ -12,6 +12,14 @@ service cloud.firestore {
     // 학원 원장님 계정: 자기 학원(academyKey) 학생만 읽기
     function isAcademy() { return isUser() && role() == 'academy'; }
     function myAcademyKey() { return get(me()).data.academyKey; }
+    // 운영위원 계정: QR 입실 관리·회의 자료(보기)·문의 답변만
+    function isStaff() { return isUser() && role() == 'staff'; }
+    // 학생·학부모 계정: 자기(자녀) 수험표와 문의하기만
+    function isFamily() { return isUser() && role() in ['student', 'parent']; }
+    function myComp() { return get(me()).data.compId; }
+    function myPart() { return get(me()).data.partId; }
+    // 문의 답변 담당 (전체 관리자 + 운영위원)
+    function isDesk() { return isAdmin() || isStaff(); }
     function compIsDemo(cid) { return get(/databases/$(database)/documents/competitions/$(cid)).data.demo == true; }
     function setupPath() { return /databases/$(database)/documents/meta/setup; }
 
@@ -22,7 +30,7 @@ service cloud.firestore {
         && getAfter(me()).data.role == 'admin';
     }
 
-    // 계정 역할 (admin / viewer / demo / academy) — academy 계정은 원장 계정 연결 프로그램이 만듦
+    // 계정 역할 (admin / staff / viewer / demo / academy / student / parent) — academy 계정은 원장 계정 연결 프로그램이 만듦
     match /users/{uid} {
       allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
       allow create: if (isAdmin() && request.resource.data.role in ['viewer', 'demo'])
@@ -32,18 +40,21 @@ service cloud.firestore {
       allow update: if false;
     }
 
-    // 회의 자료 (관리자만) — PDF를 조각으로 나눠 저장
+    // 회의 자료 (관리자 올리기·지우기, 운영위원은 보기만) — PDF를 조각으로 나눠 저장
     match /meetingDocs/{mid} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin() || isStaff();
+      allow write: if isAdmin();
       match /chunks/{n} {
-        allow read, delete: if isAdmin();
+        allow read: if isAdmin() || isStaff();
+        allow delete: if isAdmin();
         allow create, update: if isAdmin() && request.resource.data.d is string && request.resource.data.d.size() <= 1000000;
       }
     }
 
     // 대회
     match /competitions/{cid} {
-      allow read: if isAdmin() || isViewer() || (isDemo() && resource.data.demo == true) || isAcademy();
+      allow read: if isAdmin() || isViewer() || (isDemo() && resource.data.demo == true) || isAcademy() || isStaff()
+        || (isFamily() && cid == myComp());
       allow create: if isAdmin() || (isDemo() && request.resource.data.demo == true);
       allow update: if isAdmin()
         || (isDemo() && resource.data.demo == true && request.resource.data.demo == true);
@@ -57,8 +68,31 @@ service cloud.firestore {
       // 참가자
       match /participants/{pid} {
         allow read: if isAdmin() || isViewer() || (isDemo() && compIsDemo(cid))
-          || (isAcademy() && resource.data.academyKey == myAcademyKey());
+          || (isAcademy() && resource.data.academyKey == myAcademyKey())
+          || isStaff()
+          || (isFamily() && cid == myComp() && pid == myPart());
+        // 운영위원: 입실 처리(입실 시각·방법)만 바꿀 수 있음
+        allow update: if isStaff() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['entered', 'method']);
         allow write: if isAdmin() || (isDemo() && compIsDemo(cid));
+      }
+    }
+
+    // 문의하기 (학생·학부모 → 운영위원), 게시판 댓글처럼 주고받음
+    match /inquiries/{qid} {
+      allow read: if isDesk() || (isFamily() && resource.data.uid == request.auth.uid);
+      allow create: if isFamily() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'author', 'role', 'studentName', 'compId', 'compName', 'body', 'createdAt', 'lastAt', 'lastBy', 'lastName', 'n'])
+        && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 3000;
+      allow update: if (isDesk() || (isFamily() && resource.data.uid == request.auth.uid))
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastAt', 'lastBy', 'lastName', 'n']);
+      allow delete: if isAdmin();
+      match /replies/{rid} {
+        allow read: if isDesk() || (isFamily() && get(/databases/$(database)/documents/inquiries/$(qid)).data.uid == request.auth.uid);
+        allow create: if request.resource.data.uid == request.auth.uid
+          && (isDesk() || (isFamily() && get(/databases/$(database)/documents/inquiries/$(qid)).data.uid == request.auth.uid))
+          && request.resource.data.keys().hasOnly(['uid', 'author', 'desk', 'body', 'createdAt'])
+          && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 3000;
+        allow delete: if isAdmin();
       }
     }
 
