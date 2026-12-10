@@ -320,11 +320,16 @@ function selectComp(id) {
 }
 
 /* ───────── 화면 전환 ───────── */
-const MENUS = [
+// 공용 메뉴: 학원 원장님도 보는 화면 (원장님은 성적·시상에서 자기 학원 학생만 보임)
+const COMMON_MENUS = [["info", "대회 안내"], ["awards", "성적·시상 조회"]];
+// 관리부 전용 메뉴: 학원 원장님에게는 보이지 않음
+const ADMIN_MENUS = [
   ["", "대시보드"], ["competitions", "대회 관리"], ["participants", "참가자 관리"], ["payments", "재료비 관리"], ["ledger", "지출 기록"],
   ["rooms", "고사실 배정"], ["tickets", "수험표 발급"], ["attendance", "QR 입실 관리"], ["scores", "성적·시상 관리"],
-  ["awards", "성적·시상 조회"], ["reports", "통계 및 결산"], ["meetings", "회의 자료"], ["settings", "환경 설정"], ["view", "운영위원 조회"],
+  ["reports", "통계 및 결산"], ["meetings", "회의 자료"], ["settings", "환경 설정"], ["view", "운영위원 조회"],
 ];
+const MENUS = [...COMMON_MENUS, ...ADMIN_MENUS];
+const ACADEMY_ROUTES = new Set(COMMON_MENUS.map(([k]) => k));
 // 관리자 계정에만 보이는 메뉴 (체험·조회 계정에는 안 보임)
 const ADMIN_ONLY = new Set(["meetings"]);
 // 체험(심사용) 계정에는 안 보이는 메뉴 — 실제 학생 성적이 있음
@@ -339,16 +344,22 @@ function render() {
   if (!configured) return mount(setupNotice());
   if (!S.authReady) { $app.replaceChildren(h("p", { class: "loading" }, "불러오는 중…")); return; }
   let r = route();
-  if (!S.user || !S.role) return mount(S.academy ? academyHome() : loginView());
-  if (!isManager() && r !== "view" && r !== "awards") { location.hash = "#/view"; return; }
+  if (!S.user || !S.role) {
+    if (!S.academy) return mount(loginView());
+    // 학원 원장님: 공용 메뉴만
+    if (!ACADEMY_ROUTES.has(r)) { location.hash = "#/awards"; return; }
+    return mount(layout(r, r === "info" ? infoView : awardsView, { academy: true }));
+  }
+  if (!isManager() && r !== "view" && !ACADEMY_ROUTES.has(r)) { location.hash = "#/view"; return; }
   if (r === "login") { location.hash = isManager() ? "#/" : "#/view"; return; }
   if (ADMIN_ONLY.has(r) && S.role !== "admin") { location.hash = "#/"; return; }
   if (NO_DEMO.has(r) && S.role === "demo") { location.hash = "#/"; return; }
   const views = { "": dashboardView, competitions: competitionsView, participants: participantsView, payments: paymentsView,
     rooms: roomsView, tickets: ticketsView, attendance: attendanceView, scores: scoresView, reports: reportsView,
-    meetings: meetingsView, settings: settingsView, view: viewerView, awards: awardsView, ledger: ledgerView };
+    meetings: meetingsView, settings: settingsView, view: viewerView, awards: awardsView, ledger: ledgerView, info: infoView };
   const view = views[r] ?? dashboardView;
   if (r === "view" || (r === "awards" && !isManager())) return mount(view());
+  if (r === "info" && !isManager()) { const v = view(); return mount({ ...v, el: h("main", { class: "viewer" }, h("p", {}, h("a", { href: "#/view" }, "‹ 운영위원 조회")), v.el) }); }
   mount(layout(r, view));
 }
 function mount(v) {
@@ -356,10 +367,21 @@ function mount(v) {
   $app.replaceChildren(v.el);
   v.update?.();
 }
-function layout(r, view) {
+// 메뉴: 「공용」(원장님도 보는 화면)과 「관리부 전용」으로 나눠 보여 줌
+function menuItems(r, academy, side) {
+  const link = ([k, label]) => h("a", { href: "#/" + k, class: k === r ? "on" : "", onclick: () => side.classList.remove("open") }, label);
+  const allowed = ([k]) => (!ADMIN_ONLY.has(k) || S.role === "admin") && !(NO_DEMO.has(k) && S.role === "demo");
+  if (academy) return [h("p", { class: "grp" }, "학원 원장님 메뉴"), ...COMMON_MENUS.map(link)];
+  return [
+    h("p", { class: "grp" }, "공용 · 원장님도 보는 화면"), ...COMMON_MENUS.filter(allowed).map(link),
+    h("p", { class: "grp grp-admin" }, "관리부 전용"), ...ADMIN_MENUS.filter(allowed).map(link),
+  ];
+}
+function layout(r, view, opts = {}) {
   const inner = view();
+  const academy = !!opts.academy;
   const compBox = h("div", { class: "row" });
-  const whoText = S.role === "demo" ? "체험 계정" : S.me?.title ? `${S.me.username} ${S.me.title}` : "관리자";
+  const whoText = academy ? `${S.academy} 원장님` : S.role === "demo" ? "체험 계정" : S.me?.title ? `${S.me.username} ${S.me.title}` : "관리자";
   const top = h("header", { class: "top" }, compBox, h("div", { class: "who" }, whoText));
   const side = h("aside", { class: "side" });
   const curLabel = (MENUS.find(([k]) => k === r) ?? MENUS[0])[1];
@@ -367,16 +389,16 @@ function layout(r, view) {
     h("div", { class: "brand" },
       h("div", { class: "brand-name" }, h("b", {}, "AMC ONE"), h("small", {}, "Anyang Math Competition"), h("small", {}, "경시대회 통합 관리 시스템")),
       h("span", { class: "cur" }, curLabel),
-      h("span", { class: "me" }, S.me?.title ? [h("b", {}, S.me.username), h("small", {}, S.me.title)] : whoText),
+      h("span", { class: "me" }, academy ? [h("b", {}, S.academy), h("small", {}, "원장님")]
+        : S.me?.title ? [h("b", {}, S.me.username), h("small", {}, S.me.title)] : whoText),
       h("button", { class: "burger", type: "button", "aria-label": "메뉴", onclick: () => side.classList.toggle("open") }, "☰")),
-    h("nav", { class: "menu", "aria-label": "관리 메뉴" }, MENUS.filter(([k]) => (!ADMIN_ONLY.has(k) || S.role === "admin") && !(NO_DEMO.has(k) && S.role === "demo")).map(([k, label]) =>
-      h("a", { href: "#/" + k, class: k === r ? "on" : "", onclick: () => side.classList.remove("open") }, label))),
-    h("button", { class: "out", onclick: logout }, "로그아웃"));
+    h("nav", { class: "menu", "aria-label": "메뉴" }, ...menuItems(r, academy, side)),
+    h("button", { class: "out", onclick: academy ? () => { if (confirm("로그아웃할까요?")) academyLogout(); } : logout }, "로그아웃"));
   const el = h("div", { class: "shell" }, side, h("div", { class: "main" }, top, inner.el));
   const update = () => {
     const c = comp();
     compBox.replaceChildren(
-      inner.noCompBar ? "" : S.comps.length
+      inner.noCompBar || academy ? "" : S.comps.length
         ? h("label", {}, "대회 ", h("select", { class: "sel", value: c?.id, onchange: e => selectComp(e.target.value) },
             S.comps.map(x => h("option", { value: x.id }, `${x.name} (${x.date})`))))
         : S.compsReady ? h("span", { class: "muted" }, "등록된 대회가 없습니다") : "");
@@ -1536,25 +1558,53 @@ function awardsView() {
     h("div", { class: "row", style: "justify-content:space-between;margin-bottom:8px" },
       h("h1", { style: "margin:0" }, "성적·시상 조회"),
       h("div", { class: "row" },
-        !isManager() ? h("a", { href: "#/view" }, "운영위원 조회") : "",
+        !isManager() && !S.academy ? h("a", { href: "#/view" }, "운영위원 조회") : "",
         h("button", { class: "btn-sm", type: "button", onclick: f.reload }, "새로고침"))),
     f.wrap);
-  if (!isManager()) return { el: h("main", { class: "viewer" }, body) };
+  if (!isManager() && !S.academy) return { el: h("main", { class: "viewer" }, body) };
   return { el: body, noCompBar: true };
 }
 
-// 학원 원장님 화면 (앱 관리 기능 없이 우리 학원 성적·시상만)
-function academyHome() {
-  const f = resultsFrame();
-  const el = h("main", { class: "viewer academy-home" },
-    h("div", { class: "awards" },
-      h("div", { class: "row", style: "justify-content:space-between;margin-bottom:8px" },
-        h("div", {}, h("h1", { style: "margin:0" }, "성적·시상 조회"), h("p", { class: "small muted", style: "margin:2px 0 0" }, S.academy + " 원장님")),
-        h("div", { class: "row" },
-          h("button", { class: "btn-sm", type: "button", onclick: f.reload }, "새로고침"),
-          h("button", { class: "btn-sm", type: "button", onclick: () => { if (confirm("로그아웃할까요?")) academyLogout(); } }, "로그아웃"))),
-      f.wrap));
-  return { el };
+/* 대회 안내 (공용) — 성적·시상 조회 쪽 설정(누구나 읽기)에서 가져옴 */
+const INFO_DEFAULT = {
+  round: "AMC 안양시 수학경시대회", examDate: "", checkIn: "", place: "", tel: "031-444-6780", bring: "", notes: [],
+  host: "(사)안양시학원연합회 보습분과 협의회",
+};
+function fsValue(v) {
+  if (!v) return null;
+  if ("stringValue" in v) return v.stringValue;
+  if ("integerValue" in v) return Number(v.integerValue);
+  if ("doubleValue" in v) return v.doubleValue;
+  if ("booleanValue" in v) return v.booleanValue;
+  if ("arrayValue" in v) return (v.arrayValue.values || []).map(fsValue);
+  return null;
+}
+async function readResultsSetting(name) {
+  const res = await fetch(`https://firestore.googleapis.com/v1/projects/fanmath-login/databases/(default)/documents/settings/${name}?key=${RESULTS_API_KEY}`);
+  if (!res.ok) return {};
+  const o = {};
+  Object.entries((await res.json()).fields || {}).forEach(([k, v]) => { o[k] = fsValue(v); });
+  return o;
+}
+function infoView() {
+  const box = h("div", {}, h("p", { class: "muted" }, "불러오는 중…"));
+  const el = h("div", { class: "page" }, h("h1", {}, "대회 안내"), box);
+  (async () => {
+    let cur = {}, res = {};
+    try { [cur, res] = await Promise.all([readResultsSetting("current"), readResultsSetting("results")]); } catch {}
+    const c = { ...INFO_DEFAULT, ...cur };
+    const row = (k, v) => v ? h("tr", {}, h("th", {}, k), h("td", {}, v)) : "";
+    box.replaceChildren(
+      h("section", { class: "card" }, h("h2", {}, c.round),
+        h("div", { class: "tbl-wrap" }, h("table", { class: "tbl info-tbl" }, h("tbody", {},
+          row("시험 일시", c.examDate), row("입실", c.checkIn), row("시험 장소", c.place), row("준비물", c.bring), row("문의", c.tel), row("주관", c.host))))),
+      (c.notes || []).length ? h("section", { class: "card" }, h("h2", {}, "유의 사항"), h("ul", { class: "info-notes" }, c.notes.map(n => h("li", {}, n)))) : "",
+      h("section", { class: "card" }, h("h2", {}, "성적·시상"),
+        h("p", {}, res.resultsOpen ? "성적·시상 조회가 열려 있습니다." : "아직 성적·시상 조회 기간이 아닙니다."),
+        res.notice ? h("p", { class: "small muted", style: "white-space:pre-line" }, res.notice) : "",
+        h("a", { class: "btn", href: "#/awards" }, "성적·시상 조회로 가기")));
+  })();
+  return { el, noCompBar: true };
 }
 
 /* ───────── 지출 기록 (가안) ─────────
