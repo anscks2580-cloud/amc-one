@@ -255,3 +255,5 @@ table.tbl{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px;
 /* 자동 로그인 */
 .auto-login{display:flex !important;flex-direction:row !important;align-items:center;gap:8px;margin:4px 0 14px;font-size:15px;cursor:pointer;user-select:none}
 .auto-login input{width:20px;height:20px;margin:0;accent-color:#2563eb}
+/* 아이폰: 입력 칸 글자가 16px보다 작으면 누를 때 화면이 확대되고 안 돌아옴 → 모든 입력 칸 16px */
+textarea,.q-input,input,select{font-size:16px}
