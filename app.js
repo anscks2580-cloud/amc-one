@@ -93,7 +93,7 @@ const academyEmail = async name => "ac" + (await hexHash("AMC-ACADEMY|" + String
 const ACADEMY_KEY_FN = "https://asia-northeast3-fanmath-login.cloudfunctions.net/appAcademyKey";
 // 접수 명단의 학원명 ↔ 학원 계정 맞추기: 띄어쓰기·끝의 「학원」을 빼고 비교 (원장계정_앱연결 프로그램과 같은 규칙)
 // 이름이 바뀐 학원: 계정·접수 기록은 처음 이름에 그대로 묶어 두고 화면에는 새 이름으로 보임 (성적·시상 조회와 같은 규칙)
-const RENAMED = { from: "주선생영수학학원", key: "주선생영수학", to: "지앤탑학원", toKeys: ["지앤탑", "지엔탑"],
+const RENAMED = { from: "주선생영수학학원", key: "주선생영수학", to: "지엔탑학원", toKeys: ["지앤탑", "지엔탑"],
   merged: "지엔탑", mergedName: "지엔탑학원" };   // merged: 따로 들어와 있던 같은 학원 (한 학원으로 합침)
 const academyKeyOf = s => {
   const k = String(s || "").normalize("NFC").replace(/\s+/g, "").replace(/학원$/, "").toLowerCase();
