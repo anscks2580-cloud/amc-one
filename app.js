@@ -93,10 +93,11 @@ const academyEmail = async name => "ac" + (await hexHash("AMC-ACADEMY|" + String
 const ACADEMY_KEY_FN = "https://asia-northeast3-fanmath-login.cloudfunctions.net/appAcademyKey";
 // 접수 명단의 학원명 ↔ 학원 계정 맞추기: 띄어쓰기·끝의 「학원」을 빼고 비교 (원장계정_앱연결 프로그램과 같은 규칙)
 // 이름이 바뀐 학원: 계정·접수 기록은 처음 이름에 그대로 묶어 두고 화면에는 새 이름으로 보임 (성적·시상 조회와 같은 규칙)
-const RENAMED = { from: "주선생영수학학원", key: "주선생영수학", to: "지앤탑학원", toKey: "지앤탑" };
+const RENAMED = { from: "주선생영수학학원", key: "주선생영수학", to: "지앤탑학원", toKeys: ["지앤탑", "지엔탑"],
+  merged: "지엔탑", mergedName: "지엔탑학원" };   // merged: 따로 들어와 있던 같은 학원 (한 학원으로 합침)
 const academyKeyOf = s => {
   const k = String(s || "").normalize("NFC").replace(/\s+/g, "").replace(/학원$/, "").toLowerCase();
-  return k === RENAMED.toKey ? RENAMED.key : k;
+  return RENAMED.toKeys.includes(k) ? RENAMED.key : k;
 };
 const academyLabel = s => academyKeyOf(s) === RENAMED.key ? RENAMED.to : s;
 const relabelPart = p => p.kind === "학원 접수" && p.location ? { ...p, location: academyLabel(p.location) } : p;
@@ -318,6 +319,18 @@ function watchComps() {
   }, err => { console.error(err); S.compsReady = true; refresh(); });
 }
 let watchingFor = null;
+// 합쳐진 학원 학생을 한 학원으로 옮김 (관리자가 열 때 한 번, 이미 옮겼으면 아무것도 안 함)
+let merging = false;
+async function mergeParts(docs) {
+  const old = docs.filter(d => d.data().academyKey === RENAMED.merged);
+  if (!old.length || merging) return;
+  merging = true;
+  try {
+    const b = writeBatch(db);
+    old.slice(0, 400).forEach(d => b.update(d.ref, { academyKey: RENAMED.key }));
+    await b.commit();
+  } catch (e) { console.warn("학원 합치기 실패", e); }
+}
 function watchParts() {
   const c = comp();
   if (watchingFor === (c?.id ?? null)) return;
@@ -332,6 +345,7 @@ function watchParts() {
   }
   const partsQuery = isAcademy() ? query(partsCol(c.id), where("academyKey", "==", S.me?.academyKey ?? "-")) : partsCol(c.id);
   unsubParts = onSnapshot(partsQuery, snap => {
+    if (S.role === "admin") mergeParts(snap.docs);
     S.parts = snap.docs.map(d => relabelPart({ id: d.id, ...d.data() }))
       .sort((a, b) => a.name.localeCompare(b.name, "ko") || a.id.localeCompare(b.id));
     S.partsReady = true;
@@ -1575,16 +1589,21 @@ function viewerView() {
 
 // 학원 원장님 계정: 성적 쪽 학원 계정(아이디 = 학원 이름)으로 확인한 뒤, 서버에서 받은 앱 원장 계정으로 로그인
 // 반환: null = 학원 계정 아님(비밀번호 틀림 포함), { error } = 학원 계정은 맞지만 앱 연결 안 됨, { ok }
+let freshAcademy = false;   // 방금 학원 계정으로 로그인했는지
 async function academySignIn(cred) {
   const tmp = initializeApp(RESULTS_CONFIG, "acad-" + Date.now());
   try {
     const ta = initializeAuth(tmp, { persistence: inMemoryPersistence });
     let u;
-    try { u = await signInWithEmailAndPassword(ta, await academyEmail(academyKeyOf(cred.id) === RENAMED.key ? RENAMED.from : cred.id), authPw(cred.pw)); } catch { return null; }
+    for (const name of academyKeyOf(cred.id) === RENAMED.key ? [RENAMED.from, RENAMED.mergedName] : [cred.id]) {
+      try { u = await signInWithEmailAndPassword(ta, await academyEmail(name), authPw(cred.pw)); break; } catch { /* 다음 계정 */ }
+    }
+    if (!u) return null;
     const res = await fetch(ACADEMY_KEY_FN, { method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + (await u.user.getIdToken()) }, body: JSON.stringify({ data: {} }) });
     const j = await res.json().catch(() => ({}));
     if (!j.result?.email) return { error: j.error?.message || "학원 계정을 앱에 연결하지 못했습니다. AMC 위원회에 문의해 주세요." };
+    freshAcademy = true;
     clearResultsSession();       // 앞사람 성적 화면 로그인이 남아 있지 않게
     location.hash = "#/awards";
     await signInWithEmailAndPassword(auth, j.result.email, j.result.password);
@@ -1986,6 +2005,8 @@ if (configured) {
       try { S.me = (await getDoc(doc(db, "users", user.uid))).data() ?? null; S.role = S.me?.role ?? null; if (S.role === "academy" && S.me.username) S.me.username = academyLabel(S.me.username); } catch { S.me = null; S.role = null; }
       if (!S.role) { await signOut(auth); alert("접속 권한이 없는 계정입니다. 관리자에게 문의해 주세요."); return; }
     }
+    // 합쳐지기 전 계정으로 자동 로그인된 원장님: 한 번 다시 로그인하면 합쳐진 학원으로 들어감
+    if (S.role === "academy" && S.me.academyKey === RENAMED.merged && !freshAcademy) { clearResultsSession(); await signOut(auth); return; }
     S.authReady = true;
     if (S.role) watchComps(); else { unsubComps?.(); unsubParts?.(); unsubComps = unsubParts = null; watchingFor = null; S.comps = []; S.parts = []; S.compsReady = false; }
     render();
