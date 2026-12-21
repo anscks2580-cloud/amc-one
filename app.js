@@ -92,7 +92,14 @@ const RESULTS_FN = "https://asia-northeast3-fanmath-login.cloudfunctions.net/app
 const academyEmail = async name => "ac" + (await hexHash("AMC-ACADEMY|" + String(name || "").replace(/\s+/g, ""))).slice(0, 24) + "@amc.fanmath.co.kr";
 const ACADEMY_KEY_FN = "https://asia-northeast3-fanmath-login.cloudfunctions.net/appAcademyKey";
 // 접수 명단의 학원명 ↔ 학원 계정 맞추기: 띄어쓰기·끝의 「학원」을 빼고 비교 (원장계정_앱연결 프로그램과 같은 규칙)
-const academyKeyOf = s => String(s || "").normalize("NFC").replace(/\s+/g, "").replace(/학원$/, "").toLowerCase();
+// 이름이 바뀐 학원: 계정·접수 기록은 처음 이름에 그대로 묶어 두고 화면에는 새 이름으로 보임 (성적·시상 조회와 같은 규칙)
+const RENAMED = { from: "주선생영수학학원", key: "주선생영수학", to: "지앤탑학원", toKey: "지앤탑" };
+const academyKeyOf = s => {
+  const k = String(s || "").normalize("NFC").replace(/\s+/g, "").replace(/학원$/, "").toLowerCase();
+  return k === RENAMED.toKey ? RENAMED.key : k;
+};
+const academyLabel = s => academyKeyOf(s) === RENAMED.key ? RENAMED.to : s;
+const relabelPart = p => p.kind === "학원 접수" && p.location ? { ...p, location: academyLabel(p.location) } : p;
 // 로그아웃할 때 성적·시상 화면의 로그인도 같이 지움 (같은 기기를 다른 사람이 쓸 때 대비)
 function clearResultsSession() {
   try {
@@ -319,13 +326,13 @@ function watchParts() {
   if (!c) return;
   if (isFamily()) {   // 학생·학부모: 자기(자녀) 한 명만
     unsubParts = onSnapshot(doc(partsCol(c.id), S.me.partId), d => {
-      S.parts = d.exists() ? [{ id: d.id, ...d.data() }] : []; S.partsReady = true; refresh();
+      S.parts = d.exists() ? [relabelPart({ id: d.id, ...d.data() })] : []; S.partsReady = true; refresh();
     }, err => { console.error(err); S.partsReady = true; refresh(); });
     return;
   }
   const partsQuery = isAcademy() ? query(partsCol(c.id), where("academyKey", "==", S.me?.academyKey ?? "-")) : partsCol(c.id);
   unsubParts = onSnapshot(partsQuery, snap => {
-    S.parts = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+    S.parts = snap.docs.map(d => relabelPart({ id: d.id, ...d.data() }))
       .sort((a, b) => a.name.localeCompare(b.name, "ko") || a.id.localeCompare(b.id));
     S.partsReady = true;
     refresh();
@@ -1573,7 +1580,7 @@ async function academySignIn(cred) {
   try {
     const ta = initializeAuth(tmp, { persistence: inMemoryPersistence });
     let u;
-    try { u = await signInWithEmailAndPassword(ta, await academyEmail(cred.id), authPw(cred.pw)); } catch { return null; }
+    try { u = await signInWithEmailAndPassword(ta, await academyEmail(academyKeyOf(cred.id) === RENAMED.key ? RENAMED.from : cred.id), authPw(cred.pw)); } catch { return null; }
     const res = await fetch(ACADEMY_KEY_FN, { method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + (await u.user.getIdToken()) }, body: JSON.stringify({ data: {} }) });
     const j = await res.json().catch(() => ({}));
@@ -1976,7 +1983,7 @@ if (configured) {
     if (user && localStorage.getItem(AUTO_KEY) === null) { await signOut(auth); return; }
     S.user = user; S.role = null;
     if (user) {
-      try { S.me = (await getDoc(doc(db, "users", user.uid))).data() ?? null; S.role = S.me?.role ?? null; } catch { S.me = null; S.role = null; }
+      try { S.me = (await getDoc(doc(db, "users", user.uid))).data() ?? null; S.role = S.me?.role ?? null; if (S.role === "academy" && S.me.username) S.me.username = academyLabel(S.me.username); } catch { S.me = null; S.role = null; }
       if (!S.role) { await signOut(auth); alert("접속 권한이 없는 계정입니다. 관리자에게 문의해 주세요."); return; }
     }
     S.authReady = true;
